@@ -1,0 +1,92 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Component registration: privilege, variables, status, functions, and the
+# performance_schema table, without any repository configured.
+
+INSTALL COMPONENT 'file://component_marina';
+GRANT MARINA_ADMIN ON *.* TO 'root'@'localhost';
+SELECT component_urn FROM mysql.component WHERE component_urn = 'file://component_marina';
+
+SELECT PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES
+  WHERE PRIVILEGE_TYPE = 'MARINA_ADMIN' AND GRANTEE = "'root'@'localhost'";
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME LIKE 'marina.%' ORDER BY VARIABLE_NAME;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+SHOW COLUMNS FROM performance_schema.marina_catalog;
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+
+--echo # Read-only variables cannot be changed at runtime
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL marina.auto_refresh = OFF;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL marina.connect_timeout = 30;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SET GLOBAL marina.config_file = '/tmp/marina.cnf';
+
+--echo # Refresh without any [marina:NAME] section fails and keeps the catalog
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+SELECT @@marina.refresh;
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina.refresh = 'maybe';
+
+--echo # Function argument checks
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_install();
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_install('a', 'b', 'c');
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_install(1);
+--error ER_UDF_ERROR
+SELECT marina_install('');
+--error ER_UDF_ERROR
+SELECT marina_install('bad name!');
+--error ER_UDF_ERROR
+SELECT marina_install('uuid_v7');
+--error ER_UDF_ERROR
+SELECT marina_update('uuid_v7', 'community');
+--error ER_UDF_ERROR
+SELECT marina_uninstall('uuid_v7');
+
+--echo # The internal loader function cannot be called from SQL
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_component_action('install', 'uuid_v7');
+
+--echo # Every operation requires MARINA_ADMIN
+CREATE USER marina_user@localhost;
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO marina_user@localhost;
+--connect (unprivileged, localhost, marina_user,,)
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_install('uuid_v7');
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_update('uuid_v7');
+--error ER_CANT_INITIALIZE_UDF
+SELECT marina_uninstall('uuid_v7');
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+--connection default
+--disconnect unprivileged
+
+GRANT MARINA_ADMIN ON *.* TO marina_user@localhost;
+--connect (privileged, localhost, marina_user,,)
+--error ER_UDF_ERROR
+SELECT marina_install('uuid_v7');
+--connection default
+--disconnect privileged
+DROP USER marina_user@localhost;
+
+REVOKE MARINA_ADMIN ON *.* FROM 'root'@'localhost';
+UNINSTALL COMPONENT 'file://component_marina';
+SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_marina';
+--error ER_NO_SUCH_TABLE
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+--error ER_SP_DOES_NOT_EXIST
+SELECT marina_install('uuid_v7');
+
+--echo # Reinstall after unload
+INSTALL COMPONENT 'file://component_marina';
+SHOW COLUMNS FROM performance_schema.marina_catalog LIKE 'NAME';
+UNINSTALL COMPONENT 'file://component_marina';

@@ -1,0 +1,75 @@
+# Copyright (c) 2026 MariaDB Foundation
+# Copyright (c) 2026 Frederic Descamps
+# SPDX-License-Identifier: GPL-2.0-only
+
+# Repository sections are read from the server's --defaults-file (MTR's
+# my.cnf) on every refresh. These checks fail before any network access.
+
+INSTALL COMPONENT 'file://component_marina';
+GRANT MARINA_ADMIN ON *.* TO 'root'@'localhost';
+
+--copy_file $MYSQLTEST_VARDIR/my.cnf $MYSQLTEST_VARDIR/my.cnf.marina-save
+--mkdir $MYSQLTEST_VARDIR/marina-repos
+--exec echo "!includedir $MYSQLTEST_VARDIR/marina-repos" >> $MYSQLTEST_VARDIR/my.cnf
+
+--echo # Unknown options are rejected
+--write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+[marina:community]
+catalog_url=https://example.invalid/catalog.json
+trusted_key_file=/nonexistent/marina-community.pub
+enabled=1
+EOF
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+--remove_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+
+--echo # Only HTTPS catalog URLs are accepted
+--write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+[marina:community]
+catalog_url=http://example.invalid/catalog.json
+trusted_key_file=/nonexistent/marina-community.pub
+EOF
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+--remove_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+
+--echo # The trusted key must be an absolute path
+--write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+[marina:community]
+catalog_url=https://example.invalid/catalog.json
+trusted_key_file=marina-community.pub
+EOF
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+--remove_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+
+--echo # A missing trusted key fails the refresh and names the repository
+--write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
+[marina:community]
+catalog_url=https://example.invalid/catalog.json
+trusted_key_file=/nonexistent/marina-community.pub
+
+[marina:internal]
+catalog_url=https://example.invalid/internal.json
+trusted_key_file=/nonexistent/marina-internal.pub
+EOF
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+
+--echo # Files outside *.cnf in an included directory are ignored
+--move_file $MYSQLTEST_VARDIR/marina-repos/community.cnf $MYSQLTEST_VARDIR/marina-repos/community.disabled
+--error ER_UDF_ERROR
+SET GLOBAL marina.refresh = ON;
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+--remove_file $MYSQLTEST_VARDIR/marina-repos/community.disabled
+
+--rmdir $MYSQLTEST_VARDIR/marina-repos
+--remove_file $MYSQLTEST_VARDIR/my.cnf
+--move_file $MYSQLTEST_VARDIR/my.cnf.marina-save $MYSQLTEST_VARDIR/my.cnf
+REVOKE MARINA_ADMIN ON *.* FROM 'root'@'localhost';
+UNINSTALL COMPONENT 'file://component_marina';

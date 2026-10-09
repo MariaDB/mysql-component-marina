@@ -1,0 +1,115 @@
+INSTALL COMPONENT 'file://component_marina';
+GRANT MARINA_ADMIN ON *.* TO 'root'@'localhost';
+SELECT component_urn FROM mysql.component WHERE component_urn = 'file://component_marina';
+component_urn
+file://component_marina
+SELECT PRIVILEGE_TYPE FROM INFORMATION_SCHEMA.USER_PRIVILEGES
+WHERE PRIVILEGE_TYPE = 'MARINA_ADMIN' AND GRANTEE = "'root'@'localhost'";
+PRIVILEGE_TYPE
+MARINA_ADMIN
+SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
+WHERE VARIABLE_NAME LIKE 'marina.%' ORDER BY VARIABLE_NAME;
+VARIABLE_NAME	VARIABLE_VALUE
+marina.auto_refresh	ON
+marina.config_file	
+marina.connect_timeout	10
+marina.refresh	OFF
+marina.transfer_timeout	120
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	No named repositories configured; add a [marina:name] section
+SHOW COLUMNS FROM performance_schema.marina_catalog;
+Field	Type	Null	Key	Default	Extra
+CATALOG	varchar(128)	YES		NULL	
+NAME	varchar(128)	YES		NULL	
+REPOSITORY	varchar(2048)	YES		NULL	
+PLUGIN_VERSION	varchar(255)	YES		NULL	
+MYSQL_VERSION	varchar(255)	YES		NULL	
+ARCHITECTURE	varchar(64)	YES		NULL	
+SONAME	varchar(128)	YES		NULL	
+DOWNLOAD_URL	varchar(2048)	YES		NULL	
+SHA256	varchar(64)	YES		NULL	
+ARCHIVE_TYPE	varchar(16)	YES		NULL	
+ARCHIVE_MEMBER	varchar(1024)	YES		NULL	
+COMPATIBLE	varchar(3)	YES		NULL	
+INSTALLED	varchar(3)	YES		NULL	
+LOADED	varchar(3)	YES		NULL	
+INSTALLED_VERSION	varchar(255)	YES		NULL	
+PLUGIN_TYPES	varchar(1024)	YES		NULL	
+LICENSE	varchar(255)	YES		NULL	
+MATURITY	varchar(255)	YES		NULL	
+DESCRIPTION	varchar(2048)	YES		NULL	
+DEPENDENCIES	varchar(2048)	YES		NULL	
+KIND	varchar(16)	YES		NULL	
+PLUGIN_NAMES	varchar(2048)	YES		NULL	
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+COUNT(*)
+0
+# Read-only variables cannot be changed at runtime
+SET GLOBAL marina.auto_refresh = OFF;
+ERROR HY000: Variable 'marina.auto_refresh' is a read only variable
+SET GLOBAL marina.connect_timeout = 30;
+ERROR HY000: Variable 'marina.connect_timeout' is a read only variable
+SET GLOBAL marina.config_file = '/tmp/marina.cnf';
+ERROR HY000: Variable 'marina.config_file' is a read only variable
+# Refresh without any [marina:NAME] section fails and keeps the catalog
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; No named repositories configured; add a [marina:name] section
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	No named repositories configured; add a [marina:name] section
+SELECT @@marina.refresh;
+@@marina.refresh
+0
+SET GLOBAL marina.refresh = 'maybe';
+ERROR 42000: Variable 'marina.refresh' can't be set to the value of 'maybe'
+# Function argument checks
+SELECT marina_install();
+ERROR HY000: Can't initialize function 'marina_install'; Expected name and optional repository name
+SELECT marina_install('a', 'b', 'c');
+ERROR HY000: Can't initialize function 'marina_install'; Expected name and optional repository name
+SELECT marina_install(1);
+ERROR HY000: Can't initialize function 'marina_install'; Arguments must be strings
+SELECT marina_install('');
+ERROR HY000: marina UDF failed; Arguments must be nonempty valid names (at most 128 characters)
+SELECT marina_install('bad name!');
+ERROR HY000: marina UDF failed; Arguments must be nonempty valid names (at most 128 characters)
+SELECT marina_install('uuid_v7');
+ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+SELECT marina_update('uuid_v7', 'community');
+ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+SELECT marina_uninstall('uuid_v7');
+ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+# The internal loader function cannot be called from SQL
+SELECT marina_component_action('install', 'uuid_v7');
+ERROR HY000: Can't initialize function 'marina_component_action'; This function is reserved for Marina's internal session
+# Every operation requires MARINA_ADMIN
+CREATE USER marina_user@localhost;
+GRANT SYSTEM_VARIABLES_ADMIN ON *.* TO marina_user@localhost;
+SELECT marina_install('uuid_v7');
+ERROR HY000: Can't initialize function 'marina_install'; MARINA_ADMIN privilege is required
+SELECT marina_update('uuid_v7');
+ERROR HY000: Can't initialize function 'marina_update'; MARINA_ADMIN privilege is required
+SELECT marina_uninstall('uuid_v7');
+ERROR HY000: Can't initialize function 'marina_uninstall'; MARINA_ADMIN privilege is required
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; MARINA_ADMIN privilege is required
+GRANT MARINA_ADMIN ON *.* TO marina_user@localhost;
+SELECT marina_install('uuid_v7');
+ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+DROP USER marina_user@localhost;
+REVOKE MARINA_ADMIN ON *.* FROM 'root'@'localhost';
+UNINSTALL COMPONENT 'file://component_marina';
+SELECT COUNT(*) FROM mysql.component WHERE component_urn = 'file://component_marina';
+COUNT(*)
+0
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+ERROR 42S02: Table 'performance_schema.marina_catalog' doesn't exist
+SELECT marina_install('uuid_v7');
+ERROR 42000: FUNCTION test.marina_install does not exist
+# Reinstall after unload
+INSTALL COMPONENT 'file://component_marina';
+SHOW COLUMNS FROM performance_schema.marina_catalog LIKE 'NAME';
+Field	Type	Null	Key	Default	Extra
+NAME	varchar(128)	YES		NULL	
+UNINSTALL COMPONENT 'file://component_marina';

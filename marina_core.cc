@@ -1,0 +1,1116 @@
+// Copyright (c) 2026 MariaDB Foundation
+// Copyright (c) 2026 Frederic Descamps
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Ported from mariadb-plugin-marina; server integration uses Host callbacks.
+#include <curl/curl.h>
+#include <archive.h>
+#include <archive_entry.h>
+#include <openssl/evp.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+#ifndef O_NOFOLLOW
+#define O_NOFOLLOW 0
+#endif
+
+#define MAX_CATALOG_BYTES (4U * 1024U * 1024U)
+#define MAX_PLUGIN_BYTES (256U * 1024U * 1024U)
+#define MAX_SIGNATURE_BYTES (16U * 1024U)
+#define MAX_PUBLIC_KEY_BYTES (4U * 1024U)
+
+#include <rapidjson/document.h>
+#include <stdexcept>
+#include <utility>
+#include "marina_core.h"
+#include "marina_repositories.h"
+namespace marina {
+static Host host;
+static std::mutex repo_lock;
+static std::mutex operation_lock;
+static std::vector<Repo_entry> entries;
+static char status_message[2048] = "Catalog has not been refreshed";
+static unsigned long repo_connect_timeout = 10;
+static unsigned long repo_transfer_timeout = 120;
+
+static void set_message(const std::string& s) {
+  std::lock_guard<std::mutex> guard(repo_lock);
+  snprintf(status_message, sizeof(status_message), "%s", s.c_str());
+}
+
+struct Download {
+  std::string data;
+  size_t limit;
+  bool too_large;
+  Download(size_t n) : limit(n), too_large(false) {}
+};
+
+static size_t curl_write(char* ptr, size_t size, size_t nmemb, void* opaque) {
+  Download* d = static_cast<Download*>(opaque);
+  if (size && nmemb > SIZE_MAX / size) {
+    d->too_large = true;
+    return 0;
+  }
+  size_t n = size * nmemb;
+  if (n > d->limit - std::min(d->limit, d->data.size())) {
+    d->too_large = true;
+    return 0;
+  }
+  try {
+    d->data.append(ptr, n);
+  } catch (...) {
+    return 0;
+  }
+  return n;
+}
+
+static bool https_url(const std::string& url) {
+  return url.size() > 8 && url.compare(0, 8, "https://") == 0;
+}
+
+static bool https_fetch(const std::string& url, size_t limit, std::string* out,
+                        std::string* error) {
+  if (!https_url(url)) {
+    *error = "Only https:// URLs are allowed";
+    return false;
+  }
+  CURL* curl = curl_easy_init();
+  if (!curl) {
+    *error = "Cannot initialize libcurl";
+    return false;
+  }
+  Download d(limit);
+  char curl_error[CURL_ERROR_SIZE] = {0};
+  curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+#if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+  curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, (long)CURLPROTO_HTTPS);
+#endif
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)repo_connect_timeout);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)repo_transfer_timeout);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  // HTTP/1.1 and bounded retries tolerate incomplete HTTP/2 TLS shutdowns.
+  curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, "mysql-marina/0.1");
+  curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_error);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &d);
+  CURLcode rc = CURLE_OK;
+  long response = 0;
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    d.data.clear();
+    d.too_large = false;
+    curl_error[0] = 0;
+    response = 0;
+    rc = curl_easy_perform(curl);
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+    bool transient = rc == CURLE_RECV_ERROR || rc == CURLE_PARTIAL_FILE ||
+                     rc == CURLE_SSL_CONNECT_ERROR || rc == CURLE_GOT_NOTHING ||
+                     rc == CURLE_HTTP2 || response == 429 || response >= 500;
+    if (!transient || d.too_large || attempt == 2)
+      break;
+  }
+  curl_easy_cleanup(curl);
+  if (rc != CURLE_OK || response < 200 || response >= 300) {
+    if (d.too_large)
+      *error = "Download exceeds configured safety limit";
+    else if (rc != CURLE_OK)
+      *error = curl_error[0] ? curl_error : curl_easy_strerror(rc);
+    else
+      *error = "HTTP " + std::to_string(response) + " returned for " + url;
+    return false;
+  }
+  out->swap(d.data);
+  return true;
+}
+
+// Production uses the HTTPS transport; core tests supply a deterministic host
+// transport.
+static bool fetch(const std::string& url, size_t limit, std::string* out,
+                  std::string* error) {
+  return host.download ? host.download(url, limit, out, error)
+                       : https_fetch(url, limit, out, error);
+}
+
+static bool read_trusted_key(std::string* contents, std::string* error,
+                             const char* key_file) {
+  if (!key_file || !key_file[0]) {
+    *error =
+        "Repository trusted_key_file must name a local Minisign public key";
+    return false;
+  }
+  int fd = open(key_file, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    *error =
+        std::string("Cannot open trusted Minisign key: ") + strerror(errno);
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      st.st_size > MAX_PUBLIC_KEY_BYTES) {
+    close(fd);
+    *error =
+        "Trusted Minisign key must be a non-empty regular file under 4 KiB";
+    return false;
+  }
+  if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH))) {
+    close(fd);
+    *error =
+        "Trusted Minisign key must be root-owned and not group- or "
+        "world-writable";
+    return false;
+  }
+  contents->clear();
+  contents->resize((size_t)st.st_size);
+  size_t done = 0;
+  while (done < contents->size()) {
+    ssize_t n = read(fd, &(*contents)[done], contents->size() - done);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      close(fd);
+      *error = "Cannot read the complete trusted Minisign key";
+      return false;
+    }
+    done += (size_t)n;
+  }
+  close(fd);
+  return true;
+}
+
+static std::vector<std::string> text_lines(const std::string& text) {
+  std::vector<std::string> lines;
+  size_t begin = 0;
+  while (begin < text.size()) {
+    size_t end = text.find('\n', begin);
+    if (end == std::string::npos)
+      end = text.size();
+    std::string line = text.substr(begin, end - begin);
+    if (!line.empty() && line.back() == '\r')
+      line.pop_back();
+    lines.push_back(line);
+    begin = end + 1;
+  }
+  while (!lines.empty() && lines.back().empty())
+    lines.pop_back();
+  return lines;
+}
+
+static bool decode_base64(const std::string& input, size_t expected,
+                          std::vector<unsigned char>* output) {
+  if (input.empty() || input.size() % 4)
+    return false;
+  output->resize(input.size() / 4 * 3);
+  int n = EVP_DecodeBlock(output->data(),
+                          reinterpret_cast<const unsigned char*>(input.data()),
+                          (int)input.size());
+  if (n < 0)
+    return false;
+  if (!input.empty() && input.back() == '=')
+    --n;
+  if (input.size() > 1 && input[input.size() - 2] == '=')
+    --n;
+  if ((size_t)n != expected)
+    return false;
+  output->resize((size_t)n);
+  return true;
+}
+
+static bool ed25519_verify(const unsigned char public_key[32],
+                           const unsigned char signature[64],
+                           const unsigned char* message, size_t message_len) {
+  EVP_PKEY* key =
+      EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, public_key, 32);
+  EVP_MD_CTX* ctx = key ? EVP_MD_CTX_new() : NULL;
+  bool valid = ctx && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, key) == 1 &&
+               EVP_DigestVerify(ctx, signature, 64, message, message_len) == 1;
+  EVP_MD_CTX_free(ctx);
+  EVP_PKEY_free(key);
+  return valid;
+}
+
+static bool verify_minisign(const std::string& message,
+                            const std::string& signature_text,
+                            const std::string& public_key_text,
+                            std::string* error) {
+  const std::string trusted_prefix = "trusted comment: ";
+  std::vector<std::string> key_lines = text_lines(public_key_text);
+  std::vector<std::string> sig_lines = text_lines(signature_text);
+  if (key_lines.size() != 2 || sig_lines.size() != 4 ||
+      key_lines[0].compare(0, 18, "untrusted comment:") != 0 ||
+      sig_lines[0].compare(0, 18, "untrusted comment:") != 0 ||
+      sig_lines[2].compare(0, trusted_prefix.size(), trusted_prefix) != 0) {
+    *error = "Malformed Minisign public key or signature file";
+    return false;
+  }
+  std::vector<unsigned char> key_packet, sig_packet, global_signature;
+  if (!decode_base64(key_lines[1], 42, &key_packet) ||
+      !decode_base64(sig_lines[1], 74, &sig_packet) ||
+      !decode_base64(sig_lines[3], 64, &global_signature)) {
+    *error = "Invalid base64 or packet length in Minisign data";
+    return false;
+  }
+  if (key_packet[0] != 'E' || key_packet[1] != 'd' || sig_packet[0] != 'E' ||
+      sig_packet[1] != 'D') {
+    *error =
+        "Unsupported Minisign algorithm (an ED prehashed signature is "
+        "required)";
+    return false;
+  }
+  if (memcmp(&key_packet[2], &sig_packet[2], 8)) {
+    *error = "Minisign signature key ID does not match the trusted key";
+    return false;
+  }
+  // Minisign ED signatures authenticate a BLAKE2b-512 digest.
+  unsigned char digest[64];
+  unsigned int digest_len = 0;
+  if (EVP_Digest(message.data(), message.size(), digest, &digest_len,
+                 EVP_blake2b512(), NULL) != 1 ||
+      digest_len != sizeof(digest) ||
+      !ed25519_verify(&key_packet[10], &sig_packet[10], digest,
+                      sizeof(digest))) {
+    *error = "Catalog Minisign signature is invalid";
+    return false;
+  }
+  // The global signature binds the trusted comment to the message signature.
+  std::string trusted_comment = sig_lines[2].substr(trusted_prefix.size());
+  std::vector<unsigned char> global_message(64 + trusted_comment.size());
+  memcpy(global_message.data(), &sig_packet[10], 64);
+  memcpy(global_message.data() + 64, trusted_comment.data(),
+         trusted_comment.size());
+  if (!ed25519_verify(&key_packet[10], global_signature.data(),
+                      global_message.data(), global_message.size())) {
+    *error = "Minisign trusted-comment signature is invalid";
+    return false;
+  }
+  return true;
+}
+
+static bool json_string_field(const rapidjson::Value& object, const char* key,
+                              std::string* out, bool required,
+                              std::string* error) {
+  auto it = object.FindMember(key);
+  if (it == object.MemberEnd() && !required) {
+    out->clear();
+    return true;
+  }
+  if (it == object.MemberEnd() || !it->value.IsString()) {
+    *error = std::string("Catalog field must be a string: ") + key;
+    return false;
+  }
+  out->assign(it->value.GetString(), it->value.GetStringLength());
+  if (out->find('\0') != std::string::npos ||
+      out->find('\n') != std::string::npos ||
+      out->find('\r') != std::string::npos || out->size() > 2048) {
+    *error = std::string("Invalid or oversized catalog field: ") + key;
+    return false;
+  }
+  return true;
+}
+
+static bool safe_name(const std::string& s) {
+  if (s.empty() || s.size() > 128)
+    return false;
+  for (unsigned char c : s)
+    if (!(std::isalnum(c) || c == '_' || c == '-'))
+      return false;
+  return true;
+}
+
+static bool safe_soname(const std::string& s) {
+  if (s.size() < 4 || s.size() > 128 || s.substr(s.size() - 3) != ".so")
+    return false;
+  for (unsigned char c : s)
+    if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.'))
+      return false;
+  return s.find("..") == std::string::npos;
+}
+
+static bool valid_sha256(const std::string& s) {
+  if (s.size() != 64)
+    return false;
+  return std::all_of(s.begin(), s.end(),
+                     [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+static bool parse_catalog(const std::string& json,
+                          std::vector<Repo_entry>* parsed, std::string* error) {
+  rapidjson::Document root;
+  root.Parse<rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
+  if (root.HasParseError() || !root.IsObject() || !root.HasMember("plugins") ||
+      !root["plugins"].IsArray()) {
+    *error = "Catalog root must be an object containing a plugins array";
+    return false;
+  }
+  if (root["plugins"].Size() > 4096) {
+    *error = "Too many catalog entries";
+    return false;
+  }
+  for (const auto& obj : root["plugins"].GetArray()) {
+    if (!obj.IsObject()) {
+      *error = "Every plugins item must be an object";
+      return false;
+    }
+    // Ambiguous duplicate JSON fields are rejected, including optional fields.
+    for (auto i = obj.MemberBegin(); i != obj.MemberEnd(); ++i)
+      for (auto j = obj.MemberBegin(); j != i; ++j)
+        if (i->name == j->name) {
+          *error = "Duplicate catalog field";
+          return false;
+        }
+    Repo_entry e;
+    // Shared Marina catalogs also list MariaDB builds, marked by
+    // mariadb_version alone. They are skipped before any other validation so
+    // a MariaDB-only entry cannot make the whole catalog unusable on MySQL.
+    const bool has_mysql_version = obj.HasMember("mysql_version");
+    const bool has_mariadb_version = obj.HasMember("mariadb_version");
+    std::string mariadb_version;
+    if (has_mysql_version &&
+        !json_string_field(obj, "mysql_version", &e.mysql_version, true, error))
+      return false;
+    if (has_mariadb_version &&
+        !json_string_field(obj, "mariadb_version", &mariadb_version, true,
+                           error))
+      return false;
+    if (!has_mysql_version && !has_mariadb_version) {
+      *error = "Catalog field must be a string: mysql_version";
+      return false;
+    }
+    if (!has_mysql_version)
+      continue;
+    if (has_mariadb_version && e.mysql_version != mariadb_version) {
+      *error = "mysql_version and mariadb_version disagree";
+      return false;
+    }
+    if (!json_string_field(obj, "name", &e.name, true, error) ||
+        !json_string_field(obj, "repository", &e.repository, true, error) ||
+        !json_string_field(obj, "version", &e.version, true, error) ||
+        !json_string_field(obj, "architecture", &e.architecture, true, error) ||
+        !json_string_field(obj, "soname", &e.soname, true, error) ||
+        !json_string_field(obj, "download_url", &e.download_url, true, error) ||
+        !json_string_field(obj, "sha256", &e.sha256, true, error) ||
+        !json_string_field(obj, "archive_type", &e.archive_type, false,
+                           error) ||
+        !json_string_field(obj, "archive_member", &e.archive_member, false,
+                           error) ||
+        !json_string_field(obj, "plugin_types", &e.plugin_types, false,
+                           error) ||
+        !json_string_field(obj, "license", &e.license, false, error) ||
+        !json_string_field(obj, "maturity", &e.maturity, false, error) ||
+        !json_string_field(obj, "description", &e.description, false, error) ||
+        !json_string_field(obj, "dependencies", &e.dependencies, false,
+                           error) ||
+        !json_string_field(obj, "message", &e.message, false, error))
+      return false;
+    if (!json_string_field(obj, "kind", &e.kind, false, error) ||
+        !json_string_field(obj, "plugin_names", &e.plugin_names, false, error))
+      return false;
+    if (e.kind.empty())
+      e.kind = "component";
+    if (e.kind != "component" && e.kind != "plugin") {
+      *error = "kind must be component or plugin";
+      return false;
+    }
+    if (e.kind == "plugin" && !e.plugin_names.empty()) {
+      // Accept "a, b" as well as "a,b", and store the canonical form.
+      std::string names;
+      size_t begin = 0;
+      do {
+        size_t end = e.plugin_names.find(',', begin);
+        std::string name = e.plugin_names.substr(begin, end - begin);
+        const size_t first = name.find_first_not_of(" \t");
+        const size_t last = name.find_last_not_of(" \t");
+        name = first == std::string::npos
+                   ? ""
+                   : name.substr(first, last - first + 1);
+        if (!safe_name(name)) {
+          *error = "Catalog entry " + e.name +
+                   ": traditional plugins require comma-separated "
+                   "plugin_names, got '" +
+                   e.plugin_names + "'";
+          return false;
+        }
+        if (!names.empty())
+          names += ',';
+        names += name;
+        if (end == std::string::npos)
+          break;
+        begin = end + 1;
+      } while (true);
+      e.plugin_names = names;
+    } else if (e.kind != "plugin" && !e.plugin_names.empty()) {
+      *error = "plugin_names is only valid for traditional plugins";
+      return false;
+    }
+    if (e.version.empty() || e.version.size() > 255 ||
+        e.mysql_version.empty() || e.architecture.empty() ||
+        e.mysql_version.size() > 255 || e.architecture.size() > 64 ||
+        e.license.size() > 255 || e.maturity.size() > 255 ||
+        e.plugin_types.size() > 1024 || e.archive_member.size() > 1024) {
+      *error = "Empty version or architecture";
+      return false;
+    }
+    if (!safe_name(e.name) || !safe_soname(e.soname) ||
+        !https_url(e.repository) || !https_url(e.download_url) ||
+        !valid_sha256(e.sha256) ||
+        (!e.archive_type.empty() && e.archive_type != "tar.gz") ||
+        ((e.archive_type == "tar.gz") != !e.archive_member.empty())) {
+      *error =
+          "Unsafe name, soname, URL, or SHA-256 in catalog entry " + e.name;
+      return false;
+    }
+    std::transform(e.sha256.begin(), e.sha256.end(), e.sha256.begin(),
+                   ::tolower);
+    parsed->push_back(e);
+  }
+  return true;
+}
+
+static bool safe_archive_member(const std::string& path) {
+  if (path.empty() || path.size() > 1024 || path[0] == '/')
+    return false;
+  size_t start = 0;
+  while (start <= path.size()) {
+    size_t end = path.find('/', start);
+    std::string component = path.substr(start, end - start);
+    if (component.empty() || component == "." || component == "..")
+      return false;
+    if (end == std::string::npos)
+      break;
+    start = end + 1;
+  }
+  return true;
+}
+
+static bool plugin_payload(const Repo_entry& entry, const std::string& asset,
+                           std::string* payload, std::string* error) {
+  if (entry.archive_type.empty()) {
+    *payload = asset;
+    return true;
+  }
+  if (entry.archive_type != "tar.gz" ||
+      !safe_archive_member(entry.archive_member)) {
+    *error = "Invalid archive type or member path";
+    return false;
+  }
+
+  struct archive* reader = archive_read_new();
+  archive_read_support_filter_gzip(reader);
+  archive_read_support_format_tar(reader);
+  if (archive_read_open_memory(reader, asset.data(), asset.size()) !=
+      ARCHIVE_OK) {
+    *error = std::string("Cannot open tar.gz asset: ") +
+             archive_error_string(reader);
+    archive_read_free(reader);
+    return false;
+  }
+
+  bool found = false, failed = false;
+  struct archive_entry* item;
+  int archive_rc;
+  while ((archive_rc = archive_read_next_header(reader, &item)) == ARCHIVE_OK) {
+    const char* pathname = archive_entry_pathname(item);
+    if (archive_entry_size(item) > MAX_PLUGIN_BYTES) {
+      *error = "Archive entry exceeds safety limit";
+      failed = true;
+      break;
+    }
+    if (!pathname || entry.archive_member != pathname) {
+      archive_read_data_skip(reader);
+      continue;
+    }
+    if (found || archive_entry_filetype(item) != AE_IFREG ||
+        archive_entry_symlink(item) || archive_entry_hardlink(item)) {
+      *error = "Archive member is duplicated, linked, or not a regular file";
+      failed = true;
+      break;
+    }
+    found = true;
+    char buffer[8 * 1024];
+    for (;;) {
+      la_ssize_t n = archive_read_data(reader, buffer, sizeof(buffer));
+      if (n == 0)
+        break;
+      if (n < 0 ||
+          (size_t)n > MAX_PLUGIN_BYTES -
+                          std::min((size_t)MAX_PLUGIN_BYTES, payload->size())) {
+        *error = n < 0 ? std::string("Cannot extract plugin: ") +
+                             archive_error_string(reader)
+                       : "Extracted plugin exceeds safety limit";
+        failed = true;
+        break;
+      }
+      payload->append(buffer, (size_t)n);
+    }
+    if (failed)
+      break;
+  }
+  if (!failed && archive_rc != ARCHIVE_EOF) {
+    *error = std::string("Invalid or truncated archive: ") +
+             archive_error_string(reader);
+    failed = true;
+  }
+  archive_read_free(reader);
+  if (failed)
+    return false;
+  if (!found) {
+    *error = "Declared archive_member was not found";
+    return false;
+  }
+  if (payload->empty()) {
+    *error = "Extracted plugin is empty";
+    return false;
+  }
+  return true;
+}
+
+static bool configured_repositories(std::vector<Marina_repository>* out,
+                                    std::string* error) {
+  std::map<std::string, Marina_repository> repos;
+  for (const auto& path : host.config_files)
+    if (!repo_read_cnf(path, &repos, error))
+      return false;
+  if (repos.empty()) {
+    *error = "No named repositories configured; add a [marina:name] section";
+    return false;
+  }
+  for (const auto& pair : repos) {
+    const Marina_repository& repo = pair.second;
+    if (!https_url(repo.url) || repo.key.empty() || repo.key[0] != '/') {
+      *error =
+          "Repository '" + repo.name +
+          "' requires an HTTPS catalog_url and an absolute trusted_key_file";
+      return false;
+    }
+    out->push_back(repo);
+  }
+  return true;
+}
+
+static bool refresh_repositories(const std::vector<Marina_repository>& repos,
+                                 std::string* error) {
+  std::vector<Repo_entry> combined;
+  auto load = [](const Marina_repository& repo, std::vector<Repo_entry>* parsed,
+                 std::string* error) {
+    std::string body, signature, public_key;
+    return read_trusted_key(&public_key, error, repo.key.c_str()) &&
+           fetch(repo.url, MAX_CATALOG_BYTES, &body, error) &&
+           fetch(repo.url + ".minisig", MAX_SIGNATURE_BYTES, &signature,
+                 error) &&
+           verify_minisign(body, signature, public_key, error) &&
+           parse_catalog(body, parsed, error);
+  };
+  if (!repo_load_entries(repos, &combined, load, error))
+    return false;
+  // Publish one verified snapshot; failed refreshes preserve the previous view.
+  std::lock_guard<std::mutex> guard(repo_lock);
+  entries.swap(combined);
+  return true;
+}
+
+static bool refresh(std::string* error) {
+  std::vector<Marina_repository> repos;
+  return configured_repositories(&repos, error) &&
+         refresh_repositories(repos, error);
+}
+
+static std::string local_architecture() {
+#if defined(__x86_64__) || defined(_M_X64)
+  return "x86_64";
+#elif defined(__aarch64__)
+  return "aarch64";
+#elif defined(__i386__)
+  return "x86";
+#else
+  return "unknown";
+#endif
+}
+
+static bool compatible(const Repo_entry& e) {
+  std::string version(host.server_version);
+  return (e.architecture == "any" || e.architecture == local_architecture()) &&
+         (e.mysql_version == "any" ||
+          (version.compare(0, e.mysql_version.size(), e.mysql_version) == 0 &&
+           (version.size() == e.mysql_version.size() ||
+            version[e.mysql_version.size()] == '.' ||
+            version[e.mysql_version.size()] == '-')));
+}
+
+static std::string sha256_hex(const std::string& data) {
+  unsigned char digest[32];
+  unsigned int length = 0;
+  if (EVP_Digest(data.data(), data.size(), digest, &length, EVP_sha256(),
+                 nullptr) != 1 ||
+      length != 32)
+    throw std::runtime_error("SHA-256 failed");
+  static const char hex[] = "0123456789abcdef";
+  std::string result(64, '0');
+  for (size_t i = 0; i < sizeof(digest); ++i) {
+    result[i * 2] = hex[digest[i] >> 4];
+    result[i * 2 + 1] = hex[digest[i] & 15];
+  }
+  return result;
+}
+
+static bool write_plugin(const Repo_entry& e, const std::string& data,
+                         std::string* error) {
+  std::string final_path = host.plugin_dir + "/" + e.soname;
+  std::string temp_path = final_path + ".marina.tmp";
+  int fd =
+      open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+  if (fd < 0) {
+    *error =
+        "Cannot create temporary plugin file: " + std::string(strerror(errno));
+    return false;
+  }
+  size_t done = 0;
+  bool ok = true;
+  while (done < data.size()) {
+    ssize_t n = write(fd, data.data() + done, data.size() - done);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      ok = false;
+      break;
+    }
+    done += (size_t)n;
+  }
+  if (ok && fsync(fd))
+    ok = false;
+  if (close(fd))
+    ok = false;
+  /* link(2) publishes atomically and, unlike rename(2), never overwrites an
+     administrator-managed plugin that appeared after our initial checks. */
+  if (!ok || link(temp_path.c_str(), final_path.c_str())) {
+    int saved_errno = errno;
+    unlink(temp_path.c_str());
+    *error =
+        "Cannot install plugin file: " + std::string(strerror(saved_errno));
+    return false;
+  }
+  unlink(temp_path.c_str());
+  return true;
+}
+
+static bool sql_soname(const char* command, const Repo_entry& entry,
+                       std::string* error) {
+  return host.load(command, entry, error);
+}
+
+static bool catalog_entry(const std::string& name, Repo_entry* selected,
+                          std::string* error, const std::string& catalog = "") {
+  std::lock_guard<std::mutex> guard(repo_lock);
+  const Repo_entry* entry =
+      repo_select_entry(entries, name, catalog, compatible, error);
+  if (!entry)
+    return false;
+  *selected = *entry;
+  if (entry->soname == "marina.so" || entry->soname == "marina_agent.so" ||
+      entry->soname == "component_marina.so" ||
+      entry->soname == "component_marina_agent.so") {
+    *error = "Marina cannot manage itself or the other Marina module";
+    return false;
+  }
+  return true;
+}
+
+static std::string metadata_path(const std::string& soname) {
+  return host.plugin_dir + "/" + soname + ".marina.meta";
+}
+
+static bool read_installed_version(const std::string& soname,
+                                   std::string* version,
+                                   std::string* sha256 = NULL) {
+  int fd =
+      open(metadata_path(soname).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+    return false;
+  char data[512];
+  ssize_t length = read(fd, data, sizeof(data));
+  close(fd);
+  if (length <= 0 || length == (ssize_t)sizeof(data))
+    return false;
+  const char* newline = static_cast<const char*>(memchr(data, '\n', length));
+  size_t version_length = newline ? (size_t)(newline - data) : (size_t)length;
+  if (!version_length || version_length > 255)
+    return false;
+  version->assign(data, version_length);
+  if (sha256) {
+    sha256->clear();
+    if (newline) {
+      const char* start = newline + 1;
+      const char* end =
+          static_cast<const char*>(memchr(start, '\n', data + length - start));
+      if (end && end - start == 64)
+        sha256->assign(start, 64);
+    }
+  }
+  return true;
+}
+
+static bool write_installed_metadata(const Repo_entry& entry,
+                                     std::string* error) {
+  std::string final_path = metadata_path(entry.soname);
+  std::string temp_path = final_path + ".tmp";
+  // Metadata records the installed version, signed asset checksum, and
+  // publisher.
+  std::string content =
+      entry.version + "\n" + entry.sha256 + "\n" + entry.catalog + "\n";
+  int fd =
+      open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    *error = "Cannot create installed-version metadata: " +
+             std::string(strerror(errno));
+    return false;
+  }
+  size_t done = 0;
+  bool ok = true;
+  while (done < content.size()) {
+    ssize_t written = write(fd, content.data() + done, content.size() - done);
+    if (written < 0 && errno == EINTR)
+      continue;
+    if (written <= 0) {
+      ok = false;
+      break;
+    }
+    done += (size_t)written;
+  }
+  if (ok && fsync(fd))
+    ok = false;
+  if (close(fd))
+    ok = false;
+  if (!ok || rename(temp_path.c_str(), final_path.c_str())) {
+    int saved_errno = errno;
+    unlink(temp_path.c_str());
+    *error = "Cannot publish installed-version metadata: " +
+             std::string(strerror(saved_errno));
+    return false;
+  }
+  return true;
+}
+
+static bool loaded_version(const std::string& soname, std::string* version) {
+  Runtime_info info = host.runtime(soname);
+  *version = info.version;
+  return info.loaded;
+}
+
+static bool managed(const Repo_entry& entry, std::string* error) {
+  std::string version, checksum;
+  if (!read_installed_version(entry.soname, &version, &checksum) ||
+      !valid_sha256(checksum)) {
+    *error =
+        "Refusing to modify an unmanaged library (verified metadata is "
+        "missing)";
+    return false;
+  }
+  std::ifstream file(metadata_path(entry.soname));
+  std::string line, catalog;
+  std::getline(file, line);
+  std::getline(file, line);
+  std::getline(file, catalog);
+  if (catalog != entry.catalog) {
+    *error = "Installed library belongs to another catalog: " + catalog;
+    return false;
+  }
+  return true;
+}
+
+static bool install(const std::string& name, std::string* error,
+                    std::string* notice, const std::string& catalog = "") {
+  std::lock_guard<std::mutex> operation_guard(operation_lock);
+  Repo_entry selected;
+  if (!catalog_entry(name, &selected, error, catalog))
+    return false;
+
+  std::string path = host.plugin_dir + "/" + selected.soname;
+  struct stat st;
+  if (!lstat(path.c_str(), &st)) {
+    if (!S_ISREG(st.st_mode)) {
+      *error =
+          "Plugin path already exists but does not resolve to a regular "
+          "file: " +
+          path;
+      return false;
+    }
+    std::string installed_version, runtime_version, installed_sha256;
+    bool is_loaded = loaded_version(selected.soname, &runtime_version);
+    bool trusted = read_installed_version(selected.soname, &installed_version,
+                                          &installed_sha256);
+    if (trusted && managed(selected, error) &&
+        installed_version == selected.version &&
+        installed_sha256 == selected.sha256) {
+      if (is_loaded) {
+        *notice = selected.name + " " + installed_version +
+                  " is already installed and loaded";
+        return true;
+      }
+      if (!sql_soname("INSTALL", selected, error))
+        return false;
+      *notice =
+          "Loaded already-installed " + selected.name + " " + installed_version;
+      return true;
+    }
+    *error =
+        "Plugin path already exists without matching trusted repository "
+        "metadata: " +
+        path +
+        ". Remove or relocate it before repository installation, or load "
+        "the unmanaged file with INSTALL COMPONENT or INSTALL PLUGIN manually";
+    return false;
+  }
+  if (errno != ENOENT) {
+    *error = "Cannot inspect plugin path: " + std::string(strerror(errno));
+    return false;
+  }
+
+  std::string data;
+  if (!fetch(selected.download_url, MAX_PLUGIN_BYTES, &data, error))
+    return false;
+  if (sha256_hex(data) != selected.sha256) {
+    *error = "SHA-256 mismatch; downloaded file was not installed";
+    return false;
+  }
+  std::string payload;
+  if (!plugin_payload(selected, data, &payload, error))
+    return false;
+  if (!write_plugin(selected, payload, error))
+    return false;
+  if (!write_installed_metadata(selected, error)) {
+    unlink(path.c_str());
+    return false;
+  }
+  if (!sql_soname("INSTALL", selected, error)) {
+    /* The library and its metadata are still unreferenced when the loader
+       rejects them. Remove both so a later retry cannot mistake them for a
+       verified installation. */
+    unlink(path.c_str());
+    unlink(metadata_path(selected.soname).c_str());
+    return false;
+  }
+  *notice = "Installed and loaded " + selected.name + " " + selected.version;
+  if (!selected.dependencies.empty())
+    *notice += ". Dependencies: " + selected.dependencies;
+  if (!selected.message.empty())
+    *notice += ". " + selected.message;
+  return true;
+}
+
+static bool uninstall(const std::string& name, std::string* error,
+                      std::string* notice, const std::string& catalog = "") {
+  std::lock_guard<std::mutex> operation_guard(operation_lock);
+  Repo_entry selected;
+  if (!catalog_entry(name, &selected, error, catalog))
+    return false;
+  if (!managed(selected, error))
+    return false;
+  struct stat st;
+  if (lstat((host.plugin_dir + "/" + selected.soname).c_str(), &st) ||
+      !S_ISREG(st.st_mode)) {
+    *error = "Installed library is missing or is not a regular file";
+    return false;
+  }
+  std::string ignored_version;
+  if (loaded_version(selected.soname, &ignored_version) &&
+      !sql_soname("UNINSTALL", selected, error))
+    return false;
+  std::string path = host.plugin_dir + "/" + selected.soname;
+  if (unlink(path.c_str())) {
+    *error = "Plugin unloaded but its file could not be removed: " +
+             std::string(strerror(errno));
+    return false;
+  }
+  if (unlink(metadata_path(selected.soname).c_str()) && errno != ENOENT) {
+    *error =
+        "Plugin removed but installed-version metadata could not be removed: " +
+        std::string(strerror(errno));
+    return false;
+  }
+  *notice = "Removed " + selected.name + " (" + selected.soname + ")";
+  return true;
+}
+
+static bool update(const std::string& name, std::string* error,
+                   std::string* notice, const std::string& catalog = "") {
+  std::lock_guard<std::mutex> operation_guard(operation_lock);
+  Repo_entry selected;
+  if (!catalog_entry(name, &selected, error, catalog))
+    return false;
+  if (!managed(selected, error))
+    return false;
+
+  std::string final_path = host.plugin_dir + "/" + selected.soname;
+  std::string backup_path = final_path + ".marina.backup";
+  struct stat st;
+  if (lstat(final_path.c_str(), &st) || !S_ISREG(st.st_mode)) {
+    *error = "Installed plugin file is missing or is not a regular file";
+    return false;
+  }
+  std::string installed_version, installed_sha256;
+  std::string runtime_version;
+  auto previous = host.runtime(selected.soname);
+  bool was_loaded = previous.loaded;
+  runtime_version = previous.version;
+  Repo_entry restore_entry = selected;
+  if (!previous.plugin_names.empty()) {
+    restore_entry.plugin_names.clear();
+    for (const auto& name : previous.plugin_names) {
+      if (!restore_entry.plugin_names.empty())
+        restore_entry.plugin_names += ',';
+      restore_entry.plugin_names += name;
+    }
+  }
+  read_installed_version(selected.soname, &installed_version,
+                         &installed_sha256);
+  if (installed_version.empty())
+    installed_version = runtime_version;
+  if (installed_version == selected.version &&
+      installed_sha256 == selected.sha256) {
+    *notice = selected.name + " " + selected.version +
+              " is already installed; no download or update was needed";
+    return true;
+  }
+
+  /* Fetch and authenticate the replacement while the old plugin is live. */
+  std::string data;
+  if (!fetch(selected.download_url, MAX_PLUGIN_BYTES, &data, error))
+    return false;
+  if (sha256_hex(data) != selected.sha256) {
+    *error = "SHA-256 mismatch; the installed plugin was not changed";
+    return false;
+  }
+  std::string payload;
+  if (!plugin_payload(selected, data, &payload, error))
+    return false;
+
+  if (!lstat(backup_path.c_str(), &st) || errno != ENOENT) {
+    *error = "A previous update backup exists; manual recovery is required";
+    return false;
+  }
+  if (was_loaded && !sql_soname("UNINSTALL", selected, error))
+    return false;
+  if (rename(final_path.c_str(), backup_path.c_str())) {
+    std::string ignored;
+    if (was_loaded)
+      sql_soname("INSTALL", restore_entry, &ignored);
+    *error = "Plugin unloaded but its file could not be backed up: " +
+             std::string(strerror(errno));
+    return false;
+  }
+
+  std::string install_error;
+  bool updated =
+      write_plugin(selected, payload, &install_error) &&
+      (!was_loaded || sql_soname("INSTALL", selected, &install_error)) &&
+      write_installed_metadata(selected, &install_error);
+  if (!updated) {
+    // A failed multi-plugin load can leave a plugin live if its own deinit
+    // fails. Never unlink a library still in use. Keep the backup for manual
+    // recovery.
+    if (host.runtime(selected.soname).loaded &&
+        !sql_soname("UNINSTALL", selected, error)) {
+      *error = "Update failed: " + install_error +
+               ". New library could not be unloaded; backup retained. " +
+               *error;
+      return false;
+    }
+    unlink(final_path.c_str());
+    bool restored = rename(backup_path.c_str(), final_path.c_str()) == 0;
+    std::string reload_error;
+    bool reloaded =
+        restored &&
+        (!was_loaded || sql_soname("INSTALL", restore_entry, &reload_error));
+    *error = "Update failed: " + install_error;
+    *error +=
+        reloaded
+            ? ". Previous version restored and loaded"
+            : ". WARNING: previous version could not be restored and loaded: " +
+                  reload_error;
+    return false;
+  }
+  if (unlink(backup_path.c_str())) {
+    *error = "Plugin updated, but backup file could not be removed: " +
+             std::string(strerror(errno));
+    return false;
+  }
+  *notice = "Updated " + selected.name + " to " + selected.version;
+  *notice += was_loaded ? " and loaded it" : " (it remains unloaded)";
+  if (!selected.dependencies.empty())
+    *notice += ". Dependencies: " + selected.dependencies;
+  if (!selected.message.empty())
+    *notice += ". " + selected.message;
+  return true;
+}
+
+void configure(Host value) {
+  host = std::move(value);
+}
+void set_timeouts(unsigned long connect, unsigned long transfer) {
+  std::lock_guard<std::mutex> lock(operation_lock);
+  repo_connect_timeout = connect;
+  repo_transfer_timeout = transfer;
+}
+bool refresh_catalog(std::string* error) {
+  std::lock_guard<std::mutex> lock(operation_lock);
+  bool ok = refresh(error);
+  set_message(ok ? "Catalog refreshed" : *error);
+  return ok;
+}
+bool action(const std::string& operation, const std::string& name,
+            const std::string& catalog, std::string* result) {
+  std::string error, notice;
+  bool ok = false;
+  if (operation == "install")
+    ok = install(name, &error, &notice, catalog);
+  else if (operation == "update")
+    ok = update(name, &error, &notice, catalog);
+  else if (operation == "uninstall")
+    ok = uninstall(name, &error, &notice, catalog);
+  else
+    error = "Unknown action";
+  *result = ok ? notice : error;
+  set_message(*result);
+  return ok;
+}
+std::vector<Repo_entry> snapshot() {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  return entries;
+}
+std::string message() {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  return status_message;
+}
+Runtime_info runtime_info(const std::string& soname) {
+  return host.runtime(soname);
+}
+bool installed_info(const std::string& soname, std::string* version) {
+  struct stat st;
+  if (lstat((host.plugin_dir + "/" + soname).c_str(), &st) ||
+      !S_ISREG(st.st_mode))
+    return false;
+  read_installed_version(soname, version);
+  return true;
+}
+bool is_compatible(const Repo_entry& entry) {
+  return compatible(entry);
+}
+}  // namespace marina

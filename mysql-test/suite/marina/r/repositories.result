@@ -1,0 +1,37 @@
+INSTALL COMPONENT 'file://component_marina';
+GRANT MARINA_ADMIN ON *.* TO 'root'@'localhost';
+# Unknown options are rejected
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; Unknown option in [marina:community]: enabled
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	Unknown option in [marina:community]: enabled
+# Only HTTPS catalog URLs are accepted
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+# The trusted key must be an absolute path
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+# A missing trusted key fails the refresh and names the repository
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; Repository 'community': Cannot open trusted Minisign key: No such file or directory
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	Repository 'community': Cannot open trusted Minisign key: No such file or directory
+SELECT COUNT(*) FROM performance_schema.marina_catalog;
+COUNT(*)
+0
+# Files outside *.cnf in an included directory are ignored
+SET GLOBAL marina.refresh = ON;
+ERROR HY000: marina UDF failed; No named repositories configured; add a [marina:name] section
+SHOW GLOBAL STATUS LIKE 'Marina_message';
+Variable_name	Value
+Marina_message	No named repositories configured; add a [marina:name] section
+REVOKE MARINA_ADMIN ON *.* FROM 'root'@'localhost';
+UNINSTALL COMPONENT 'file://component_marina';
