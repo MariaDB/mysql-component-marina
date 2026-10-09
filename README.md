@@ -328,7 +328,7 @@ perl mysql-test-run.pl --suite=marina --mysqld=--plugin-dir=/tmp/marina-plugins
 
 ## License
 
-Copyright (c) 2026 MariaDB Foundation and Frederic Descamps.
+Copyright (c) 2026 MariaDB Foundation.
 
 Licensed under the GNU General Public License, version 2 only
 (`GPL-2.0-only`). See [LICENSE](LICENSE) for the full terms.
