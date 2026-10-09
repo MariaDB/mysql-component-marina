@@ -33,6 +33,16 @@ SELECT @@marina.refresh;
 --error ER_WRONG_VALUE_FOR_VAR
 SET GLOBAL marina.refresh = 'maybe';
 
+--echo # Catalog conflict policy is dynamic
+SET GLOBAL marina.catalog_conflict = 'first';
+SELECT @@marina.catalog_conflict;
+SET GLOBAL marina.catalog_conflict = 0;
+SELECT @@marina.catalog_conflict;
+--error ER_WRONG_VALUE_FOR_VAR
+SET GLOBAL marina.catalog_conflict = 'LATEST';
+SET GLOBAL marina.catalog_conflict = DEFAULT;
+SELECT @@marina.catalog_conflict;
+
 --echo # Function argument checks
 --error ER_CANT_INITIALIZE_UDF
 SELECT marina_install();

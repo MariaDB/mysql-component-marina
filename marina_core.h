@@ -13,6 +13,8 @@ struct Repo_entry {
   std::string plugin_types, license, maturity, description, dependencies,
       message;
   std::string kind, plugin_names;
+  // Set by Marina staff during review; signed with the rest of the entry.
+  std::string certification, foundry_build;
 };
 struct Runtime_info {
   bool loaded = false;
@@ -40,4 +42,6 @@ bool installed_info(const std::string& soname, std::string* version);
 bool is_compatible(const Repo_entry& entry);
 std::string message();
 void set_timeouts(unsigned long connect, unsigned long transfer);
+// Takes a Repo_conflict_policy value: 0 ERROR, 1 NEWEST, 2 FIRST.
+void set_conflict_policy(unsigned long policy);
 }  // namespace marina

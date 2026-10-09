@@ -121,7 +121,9 @@ the server's command line is not readable. `!include` and `!includedir` are
 followed; included directories are read in name order and only `*.cnf` files
 are used. Like the server itself, Marina skips world-writable option files.
 
-Repository files are read on every refresh, so a new or changed repository
+Sections are kept in the order they are first read; this order is what
+`marina.catalog_conflict=FIRST` uses. Repository files are read on every
+refresh, so a new or changed repository
 takes effect after the next `SET GLOBAL marina.refresh = ON`.
 
 ## SQL reference
@@ -152,6 +154,8 @@ query reads a consistent snapshot of the catalog.
 | `DEPENDENCIES` | Runtime dependencies to install separately. |
 | `KIND` | `component` or `plugin`. |
 | `PLUGIN_NAMES` | For traditional plugins, the names passed to `INSTALL PLUGIN`. |
+| `CERTIFICATION` | `certified` when Marina staff reviewed and certified the build; otherwise `unverified`, including for catalogs that predate the field. |
+| `FOUNDRY_BUILD` | `YES` when MariaDB Foundry compiled the build from source. |
 
 A build is **compatible** when its architecture is `any` or the server's
 architecture, and its `MYSQL_VERSION` is `any` or matches the running server
@@ -168,7 +172,7 @@ result is also kept in the `Marina_message` status variable.
 | --- | --- |
 | `marina_install(name [, catalog])` | Download, verify, write, and load the component or plugin. |
 | `marina_update(name [, catalog])` | Replace an installed library with the catalog's build. |
-| `marina_uninstall(name [, catalog])` | Unload the component or plugin and remove its library. |
+| `marina_uninstall(name [, catalog])` | Unload the component or plugin and remove its library. The catalog is not needed: the library is found from any catalog that lists `name`. When given, only a library installed from that catalog is removed. |
 
 The `catalog` argument is needed only when more than one repository offers a
 compatible build with the same name.
@@ -190,7 +194,8 @@ that performs the actual loading. Calling it directly from SQL is rejected.
 
 ### System variables
 
-All variables are in the `marina` component namespace. Except `marina.refresh`,
+All variables are in the `marina` component namespace. Except `marina.refresh`
+and `marina.catalog_conflict`,
 they are read-only at runtime: set them in the option file under `[mysqld]`
 (for example `marina.connect_timeout=30`) or with `SET PERSIST_ONLY`, and
 restart.
@@ -202,6 +207,11 @@ restart.
 | `marina.connect_timeout` | `10` | HTTPS connect timeout, in seconds (1-300). |
 | `marina.transfer_timeout` | `120` | HTTPS transfer timeout, in seconds (1-3600). |
 | `marina.refresh` | `OFF` | `SET GLOBAL marina.refresh = ON` refreshes the catalogs now. Requires `MARINA_ADMIN`. |
+| `marina.catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the name has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
+
+With `NEWEST`, any trusted catalog can take over a name by publishing a higher
+version. Use `ERROR` or `FIRST` when catalogs from different publishers are
+configured side by side, or pass the catalog explicitly.
 
 ### Status variables
 

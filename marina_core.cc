@@ -46,6 +46,7 @@ static std::vector<Repo_entry> entries;
 static char status_message[2048] = "Catalog has not been refreshed";
 static unsigned long repo_connect_timeout = 10;
 static unsigned long repo_transfer_timeout = 120;
+static Repo_conflict_policy conflict_policy = REPO_CONFLICT_NEWEST;
 
 static void set_message(const std::string& s) {
   std::lock_guard<std::mutex> guard(repo_lock);
@@ -422,7 +423,12 @@ static bool parse_catalog(const std::string& json,
         !json_string_field(obj, "message", &e.message, false, error))
       return false;
     if (!json_string_field(obj, "kind", &e.kind, false, error) ||
-        !json_string_field(obj, "plugin_names", &e.plugin_names, false, error))
+        !json_string_field(obj, "plugin_names", &e.plugin_names, false,
+                           error) ||
+        !json_string_field(obj, "certification", &e.certification, false,
+                           error) ||
+        !json_string_field(obj, "foundry_build", &e.foundry_build, false,
+                           error))
       return false;
     if (e.kind.empty())
       e.kind = "component";
@@ -603,6 +609,11 @@ static bool configured_repositories(std::vector<Marina_repository>* out,
     }
     out->push_back(repo);
   }
+  // Keep configuration order so catalog_conflict=FIRST is meaningful.
+  std::stable_sort(out->begin(), out->end(),
+                   [](const Marina_repository& a, const Marina_repository& b) {
+                     return a.order < b.order;
+                   });
   return true;
 }
 
@@ -716,17 +727,22 @@ static bool sql_soname(const char* command, const Repo_entry& entry,
   return host.load(command, entry, error);
 }
 
+static bool marina_module(const std::string& soname) {
+  return soname == "marina.so" || soname == "marina_agent.so" ||
+         soname == "component_marina.so" ||
+         soname == "component_marina_agent.so";
+}
+
 static bool catalog_entry(const std::string& name, Repo_entry* selected,
                           std::string* error, const std::string& catalog = "") {
   std::lock_guard<std::mutex> guard(repo_lock);
   const Repo_entry* entry =
-      repo_select_entry(entries, name, catalog, compatible, error);
+      repo_select_entry(entries, name, catalog, compatible, error,
+                        conflict_policy);
   if (!entry)
     return false;
   *selected = *entry;
-  if (entry->soname == "marina.so" || entry->soname == "marina_agent.so" ||
-      entry->soname == "component_marina.so" ||
-      entry->soname == "component_marina_agent.so") {
+  if (marina_module(entry->soname)) {
     *error = "Marina cannot manage itself or the other Marina module";
     return false;
   }
@@ -814,20 +830,28 @@ static bool loaded_version(const std::string& soname, std::string* version) {
   return info.loaded;
 }
 
-static bool managed(const Repo_entry& entry, std::string* error) {
+// The catalog recorded at install time, or empty for unmanaged libraries.
+static std::string installed_catalog(const std::string& soname) {
   std::string version, checksum;
-  if (!read_installed_version(entry.soname, &version, &checksum) ||
-      !valid_sha256(checksum)) {
+  if (!read_installed_version(soname, &version, &checksum) ||
+      !valid_sha256(checksum))
+    return "";
+  std::ifstream file(metadata_path(soname));
+  std::string line, catalog;
+  std::getline(file, line);
+  std::getline(file, line);
+  std::getline(file, catalog);
+  return catalog;
+}
+
+static bool managed(const Repo_entry& entry, std::string* error) {
+  std::string catalog = installed_catalog(entry.soname);
+  if (catalog.empty()) {
     *error =
         "Refusing to modify an unmanaged library (verified metadata is "
         "missing)";
     return false;
   }
-  std::ifstream file(metadata_path(entry.soname));
-  std::string line, catalog;
-  std::getline(file, line);
-  std::getline(file, line);
-  std::getline(file, catalog);
   if (catalog != entry.catalog) {
     *error = "Installed library belongs to another catalog: " + catalog;
     return false;
@@ -915,14 +939,50 @@ static bool install(const std::string& name, std::string* error,
   return true;
 }
 
+// Uninstall acts on what is on disk: any catalog naming the plugin supplies
+// its soname, and catalog_conflict does not apply. The entry from the catalog
+// recorded at install time is preferred so the loader sees the original kind
+// and plugin names. A catalog argument only restricts removal to a library
+// installed from that catalog.
 static bool uninstall(const std::string& name, std::string* error,
                       std::string* notice, const std::string& catalog = "") {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
+  std::vector<Repo_entry> matches;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (const Repo_entry& e : entries)
+      if (e.name == name)
+        matches.push_back(e);
+  }
+  if (matches.empty()) {
+    *error = "No catalog entry named '" + name + "'";
+    return false;
+  }
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  bool found = false;
+  for (const Repo_entry& e : matches) {
+    if (marina_module(e.soname)) {
+      *error = "Marina cannot manage itself or the other Marina module";
+      return false;
+    }
+    std::string recorded = installed_catalog(e.soname);
+    if (recorded.empty() || (!catalog.empty() && recorded != catalog))
+      continue;
+    if (found && selected.soname != e.soname) {
+      *error = "Plugin '" + name + "' matches several installed libraries (" +
+               selected.soname + ", " + e.soname + "); remove one manually";
+      return false;
+    }
+    if (!found || e.catalog == recorded)
+      selected = e;
+    found = true;
+  }
+  if (!found) {
+    *error = "Plugin '" + name + "' is not installed by Marina" +
+             (catalog.empty() ? std::string()
+                              : " from catalog '" + catalog + "'");
     return false;
-  if (!managed(selected, error))
-    return false;
+  }
   struct stat st;
   if (lstat((host.plugin_dir + "/" + selected.soname).c_str(), &st) ||
       !S_ISREG(st.st_mode)) {
@@ -1063,6 +1123,10 @@ static bool update(const std::string& name, std::string* error,
 
 void configure(Host value) {
   host = std::move(value);
+}
+void set_conflict_policy(unsigned long policy) {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  conflict_policy = static_cast<Repo_conflict_policy>(policy);
 }
 void set_timeouts(unsigned long connect, unsigned long transfer) {
   std::lock_guard<std::mutex> lock(operation_lock);

@@ -69,6 +69,11 @@ constexpr char privilege[] = "MARINA_ADMIN";
 std::mutex settings_lock;
 bool auto_refresh = true, refresh_switch = false;
 unsigned long connect_timeout = 10, transfer_timeout = 120;
+unsigned long catalog_conflict = REPO_CONFLICT_NEWEST;
+const char* catalog_conflict_names[] = {"ERROR", "NEWEST", "FIRST", nullptr};
+TYPE_LIB catalog_conflict_typelib = {
+    sizeof(catalog_conflict_names) / sizeof(catalog_conflict_names[0]) - 1,
+    "catalog_conflict_typelib", catalog_conflict_names, nullptr};
 char* config_file = nullptr;
 bool table_registered = false, status_registered = false,
      privilege_registered = false;
@@ -409,6 +414,7 @@ void configure_host() {
   host.runtime = runtime;
   marina::configure(std::move(host));
   marina::set_timeouts(connect_timeout, transfer_timeout);
+  marina::set_conflict_policy(catalog_conflict);
 }
 bool refresh_catalog(std::string* error) {
   std::lock_guard<std::mutex> lock(settings_lock);
@@ -504,7 +510,7 @@ Udf udfs[] = {
     {"marina_uninstall", reinterpret_cast<Udf_func_any>(uninstall_udf), false}};
 
 // Each cursor owns a catalog snapshot. Concurrent refresh cannot invalidate it.
-constexpr size_t column_count = 22;
+constexpr size_t column_count = 24;
 using Row = std::array<std::string, column_count>;
 struct Cursor {
   size_t position = 0, next = 0;
@@ -545,7 +551,11 @@ PSI_table_handle* open_table(PSI_pos** position) {
            entry.description,
            entry.dependencies,
            entry.kind,
-           entry.plugin_names});
+           entry.plugin_names,
+           // Only an exact "certified" counts: anything else, including a
+           // missing field from an older catalog, is reported as unverified.
+           entry.certification == "certified" ? "certified" : "unverified",
+           entry.foundry_build == "yes" ? "YES" : "NO"});
     }
     *position = reinterpret_cast<PSI_pos*>(&cursor->position);
     return reinterpret_cast<PSI_table_handle*>(cursor.release());
@@ -607,7 +617,8 @@ void prepare_table() {
       "PLUGIN_TYPES VARCHAR(1024), LICENSE VARCHAR(255), MATURITY "
       "VARCHAR(255), "
       "DESCRIPTION VARCHAR(2048), DEPENDENCIES VARCHAR(2048), KIND "
-      "VARCHAR(16), PLUGIN_NAMES VARCHAR(2048)";
+      "VARCHAR(16), PLUGIN_NAMES VARCHAR(2048), CERTIFICATION VARCHAR(16), "
+      "FOUNDRY_BUILD VARCHAR(3)";
   table.m_ref_length = sizeof(size_t);
   table.m_acl = READONLY;
   table.get_row_count = row_count;
@@ -668,6 +679,11 @@ void refresh_update(MYSQL_THD, SYS_VAR*, void* value, const void* save) {
     sql_error("Refresh failed");
   }
 }
+void catalog_conflict_update(MYSQL_THD, SYS_VAR*, void* value,
+                             const void* save) {
+  *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
+  marina::set_conflict_policy(*static_cast<const unsigned long*>(save));
+}
 
 bool register_variables() {
   BOOL_CHECK_ARG(boolean);
@@ -677,6 +693,7 @@ bool register_variables() {
   using unsigned_long = unsigned long;
   INTEGRAL_CHECK_ARG(unsigned_long);
   unsigned_long_check_arg_s connect{10, 1, 300, 0}, transfer{120, 1, 3600, 0};
+  ENUM_CHECK_ARG(enum) conflict{REPO_CONFLICT_NEWEST, &catalog_conflict_typelib};
   auto add = [](const char* name, int flags, const char* description,
                 void* argument, void* storage,
                 mysql_sys_var_check_func check = nullptr,
@@ -707,7 +724,12 @@ bool register_variables() {
              &transfer_timeout) &&
          add("refresh", PLUGIN_VAR_BOOL,
              "Set ON to reread and verify all catalog repositories", &no,
-             &refresh_switch, refresh_check, refresh_update);
+             &refresh_switch, refresh_check, refresh_update) &&
+         add("catalog_conflict", PLUGIN_VAR_ENUM | PLUGIN_VAR_RQCMDARG,
+             "Name found in several catalogs without a catalog argument: "
+             "ERROR requires one, NEWEST picks the highest version, FIRST "
+             "picks the first configured catalog",
+             &conflict, &catalog_conflict, nullptr, catalog_conflict_update);
 }
 bool cleanup() {
   // Never unload code while a UDF is in use. Keep remaining registrations

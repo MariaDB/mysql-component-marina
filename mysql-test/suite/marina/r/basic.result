@@ -11,6 +11,7 @@ SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.global_variables
 WHERE VARIABLE_NAME LIKE 'marina.%' ORDER BY VARIABLE_NAME;
 VARIABLE_NAME	VARIABLE_VALUE
 marina.auto_refresh	ON
+marina.catalog_conflict	NEWEST
 marina.config_file	
 marina.connect_timeout	10
 marina.refresh	OFF
@@ -42,6 +43,8 @@ DESCRIPTION	varchar(2048)	YES		NULL
 DEPENDENCIES	varchar(2048)	YES		NULL	
 KIND	varchar(16)	YES		NULL	
 PLUGIN_NAMES	varchar(2048)	YES		NULL	
+CERTIFICATION	varchar(16)	YES		NULL	
+FOUNDRY_BUILD	varchar(3)	YES		NULL	
 SELECT COUNT(*) FROM performance_schema.marina_catalog;
 COUNT(*)
 0
@@ -63,6 +66,21 @@ SELECT @@marina.refresh;
 0
 SET GLOBAL marina.refresh = 'maybe';
 ERROR 42000: Variable 'marina.refresh' can't be set to the value of 'maybe'
+# Catalog conflict policy is dynamic
+SET GLOBAL marina.catalog_conflict = 'first';
+SELECT @@marina.catalog_conflict;
+@@marina.catalog_conflict
+FIRST
+SET GLOBAL marina.catalog_conflict = 0;
+SELECT @@marina.catalog_conflict;
+@@marina.catalog_conflict
+ERROR
+SET GLOBAL marina.catalog_conflict = 'LATEST';
+ERROR 42000: Variable 'marina.catalog_conflict' can't be set to the value of 'LATEST'
+SET GLOBAL marina.catalog_conflict = DEFAULT;
+SELECT @@marina.catalog_conflict;
+@@marina.catalog_conflict
+NEWEST
 # Function argument checks
 SELECT marina_install();
 ERROR HY000: Can't initialize function 'marina_install'; Expected name and optional repository name
@@ -79,7 +97,7 @@ ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
 SELECT marina_update('uuid_v7', 'community');
 ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
 SELECT marina_uninstall('uuid_v7');
-ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+ERROR HY000: marina UDF failed; No catalog entry named 'uuid_v7'
 # The internal loader function cannot be called from SQL
 SELECT marina_component_action('install', 'uuid_v7');
 ERROR HY000: Can't initialize function 'marina_component_action'; This function is reserved for Marina's internal session
