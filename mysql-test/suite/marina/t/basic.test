@@ -60,6 +60,13 @@ SELECT marina_install('uuid_v7');
 SELECT marina_update('uuid_v7', 'community');
 --error ER_UDF_ERROR
 SELECT marina_uninstall('uuid_v7');
+--echo # A version is given as name@version; uninstall takes none
+--error ER_UDF_ERROR
+SELECT marina_install('uuid_v7@');
+--error ER_UDF_ERROR
+SELECT marina_install('uuid_v7@1.0', 'community');
+--error ER_UDF_ERROR
+SELECT marina_uninstall('uuid_v7@1.0');
 
 --echo # The internal loader function cannot be called from SQL
 --error ER_CANT_INITIALIZE_UDF

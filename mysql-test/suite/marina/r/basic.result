@@ -98,6 +98,13 @@ SELECT marina_update('uuid_v7', 'community');
 ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
 SELECT marina_uninstall('uuid_v7');
 ERROR HY000: marina UDF failed; No catalog entry named 'uuid_v7'
+# A version is given as name@version; uninstall takes none
+SELECT marina_install('uuid_v7@');
+ERROR HY000: marina UDF failed; Arguments must be nonempty valid names (at most 128 characters)
+SELECT marina_install('uuid_v7@1.0', 'community');
+ERROR HY000: marina UDF failed; No compatible build of 'uuid_v7' version '1.0'
+SELECT marina_uninstall('uuid_v7@1.0');
+ERROR HY000: marina UDF failed; marina_uninstall does not take a version
 # The internal loader function cannot be called from SQL
 SELECT marina_component_action('install', 'uuid_v7');
 ERROR HY000: Can't initialize function 'marina_component_action'; This function is reserved for Marina's internal session

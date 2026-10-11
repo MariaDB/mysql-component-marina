@@ -734,11 +734,12 @@ static bool marina_module(const std::string& soname) {
 }
 
 static bool catalog_entry(const std::string& name, Repo_entry* selected,
-                          std::string* error, const std::string& catalog = "") {
+                          std::string* error, const std::string& catalog,
+                          const std::string& version) {
   std::lock_guard<std::mutex> guard(repo_lock);
   const Repo_entry* entry =
       repo_select_entry(entries, name, catalog, compatible, error,
-                        conflict_policy);
+                        conflict_policy, version);
   if (!entry)
     return false;
   *selected = *entry;
@@ -860,10 +861,11 @@ static bool managed(const Repo_entry& entry, std::string* error) {
 }
 
 static bool install(const std::string& name, std::string* error,
-                    std::string* notice, const std::string& catalog = "") {
+                    std::string* notice, const std::string& catalog,
+                    const std::string& version) {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  if (!catalog_entry(name, &selected, error, catalog, version))
     return false;
 
   std::string path = host.plugin_dir + "/" + selected.soname;
@@ -880,9 +882,15 @@ static bool install(const std::string& name, std::string* error,
     bool is_loaded = loaded_version(selected.soname, &runtime_version);
     bool trusted = read_installed_version(selected.soname, &installed_version,
                                           &installed_sha256);
-    if (trusted && managed(selected, error) &&
-        installed_version == selected.version &&
-        installed_sha256 == selected.sha256) {
+    bool owned = trusted && managed(selected, error);
+    if (owned && (installed_version != selected.version ||
+                  installed_sha256 != selected.sha256)) {
+      *error = selected.name + " " + installed_version +
+               " is already installed; use marina_update to install " +
+               selected.version;
+      return false;
+    }
+    if (owned) {
       if (is_loaded) {
         *notice = selected.name + " " + installed_version +
                   " is already installed and loaded";
@@ -1009,11 +1017,13 @@ static bool uninstall(const std::string& name, std::string* error,
   return true;
 }
 
+// With an explicit version, update also installs an older build.
 static bool update(const std::string& name, std::string* error,
-                   std::string* notice, const std::string& catalog = "") {
+                   std::string* notice, const std::string& catalog,
+                   const std::string& version) {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog))
+  if (!catalog_entry(name, &selected, error, catalog, version))
     return false;
   if (!managed(selected, error))
     return false;
@@ -1139,14 +1149,18 @@ bool refresh_catalog(std::string* error) {
   set_message(ok ? "Catalog refreshed" : *error);
   return ok;
 }
-bool action(const std::string& operation, const std::string& name,
+bool action(const std::string& operation, const std::string& spec,
             const std::string& catalog, std::string* result) {
-  std::string error, notice;
+  std::string error, notice, name, version;
   bool ok = false;
-  if (operation == "install")
-    ok = install(name, &error, &notice, catalog);
+  if (!repo_split_spec(spec, &name, &version))
+    error = "Invalid plugin name or version: '" + spec + "'";
+  else if (operation == "install")
+    ok = install(name, &error, &notice, catalog, version);
   else if (operation == "update")
-    ok = update(name, &error, &notice, catalog);
+    ok = update(name, &error, &notice, catalog, version);
+  else if (operation == "uninstall" && !version.empty())
+    error = "marina_uninstall does not take a version";
   else if (operation == "uninstall")
     ok = uninstall(name, &error, &notice, catalog);
   else

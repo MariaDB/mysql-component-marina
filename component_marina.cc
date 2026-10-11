@@ -464,9 +464,12 @@ char* execute(const char* operation, UDF_INIT* init, UDF_ARGS* args,
   try {
     if (!authorized())
       throw std::runtime_error("MARINA_ADMIN privilege is required");
+    std::string name, version;
     for (unsigned i = 0; i < args->arg_count; ++i)
       if (!args->args[i] ||
-          !repo_name_valid(std::string(args->args[i], args->lengths[i])))
+          !(i ? repo_name_valid(std::string(args->args[i], args->lengths[i]))
+              : repo_split_spec(std::string(args->args[i], args->lengths[i]),
+                                &name, &version)))
         throw std::runtime_error(
             "Arguments must be nonempty valid names (at most 128 characters)");
     auto& result = *reinterpret_cast<std::string*>(init->ptr);
