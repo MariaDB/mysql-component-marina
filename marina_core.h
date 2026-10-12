@@ -14,7 +14,12 @@ struct Repo_entry {
       message;
   std::string kind, plugin_names;
   // Set by Marina staff during review; signed with the rest of the entry.
-  std::string certification, foundry_build;
+  // trust is the catalog's own label: verified, screened, community, or
+  // commercial.
+  std::string trust, foundry_build;
+  // The Minisign key line of the federated catalog that signed this entry;
+  // empty for a configured catalog.
+  std::string signer_key;
 };
 struct Runtime_info {
   bool loaded = false;
@@ -39,9 +44,21 @@ bool action(const std::string& operation, const std::string& name,
 std::vector<Repo_entry> snapshot();
 Runtime_info runtime_info(const std::string& soname);
 bool installed_info(const std::string& soname, std::string* version);
+// Whether `entry` is the build Marina installed for its library: the catalog,
+// version, and checksum recorded at install time. Several catalog entries can
+// share a library file; only this one is the installed build.
+bool installed_build(const Repo_entry& entry);
 bool is_compatible(const Repo_entry& entry);
 std::string message();
 void set_timeouts(unsigned long connect, unsigned long transfer);
 // Takes a Repo_conflict_policy value: 0 ERROR, 1 NEWEST, 2 FIRST.
 void set_conflict_policy(unsigned long policy);
+// How a federated catalog's trust labels are read: 0 LOCAL_KEYS (kept only
+// when its key is in the trusted-keys directory), 1 ALL, 2 NONE.
+void set_trust_policy(unsigned long policy);
+// The directory of Minisign public keys (*.pub) read at each refresh.
+void set_trusted_keys_dir(const std::string& dir);
+// The trust label shown and used for `entry`: its catalog's own label, or
+// "community" when the federated-trust policy does not accept it.
+std::string effective_trust(const Repo_entry& entry);
 }  // namespace marina

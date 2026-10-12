@@ -24,12 +24,15 @@
 #include <mysql/udf_registration_types.h>
 #include <mysql/status_var.h>
 #include <array>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
 #include "marina_core.h"
 #include "marina_repositories.h"
 
@@ -68,13 +71,32 @@ namespace {
 constexpr char privilege[] = "MARINA_ADMIN";
 std::mutex settings_lock;
 bool auto_refresh = true, refresh_switch = false;
+// While the component registers its variables, persisted values are applied
+// without a session to check privileges against.
+bool initializing = true;
 unsigned long connect_timeout = 10, transfer_timeout = 120;
 unsigned long catalog_conflict = REPO_CONFLICT_NEWEST;
+// Background refresh: every refresh_interval seconds (0 turns it off, values
+// below REFRESH_INTERVAL_MIN count as that), measured from the last automatic
+// refresh. A failed refresh keeps the previous catalog, as marina.refresh does.
+const unsigned long REFRESH_INTERVAL_MIN = 60;
+unsigned long refresh_interval = 0;
+std::mutex refresher_lock;
+std::condition_variable refresher_wake;
+bool refresher_stop = false;
+std::thread refresher;
 const char* catalog_conflict_names[] = {"ERROR", "NEWEST", "FIRST", nullptr};
 TYPE_LIB catalog_conflict_typelib = {
     sizeof(catalog_conflict_names) / sizeof(catalog_conflict_names[0]) - 1,
     "catalog_conflict_typelib", catalog_conflict_names, nullptr};
+// How federated catalogs' trust labels are read; see marina::set_trust_policy.
+unsigned long federated_trust = 0;
+const char* federated_trust_names[] = {"LOCAL_KEYS", "ALL", "NONE", nullptr};
+TYPE_LIB federated_trust_typelib = {
+    sizeof(federated_trust_names) / sizeof(federated_trust_names[0]) - 1,
+    "federated_trust_typelib", federated_trust_names, nullptr};
 char* config_file = nullptr;
+char* trusted_keys_dir = nullptr;
 bool table_registered = false, status_registered = false,
      privilege_registered = false;
 std::vector<const char*> variables;
@@ -415,6 +437,8 @@ void configure_host() {
   marina::configure(std::move(host));
   marina::set_timeouts(connect_timeout, transfer_timeout);
   marina::set_conflict_policy(catalog_conflict);
+  marina::set_trust_policy(federated_trust);
+  marina::set_trusted_keys_dir(trusted_keys_dir ? trusted_keys_dir : "");
 }
 bool refresh_catalog(std::string* error) {
   std::lock_guard<std::mutex> lock(settings_lock);
@@ -467,7 +491,8 @@ char* execute(const char* operation, UDF_INIT* init, UDF_ARGS* args,
     std::string name, version;
     for (unsigned i = 0; i < args->arg_count; ++i)
       if (!args->args[i] ||
-          !(i ? repo_name_valid(std::string(args->args[i], args->lengths[i]))
+          !(i ? repo_catalog_valid(
+                    std::string(args->args[i], args->lengths[i]))
               : repo_split_spec(std::string(args->args[i], args->lengths[i]),
                                 &name, &version)))
         throw std::runtime_error(
@@ -513,7 +538,7 @@ Udf udfs[] = {
     {"marina_uninstall", reinterpret_cast<Udf_func_any>(uninstall_udf), false}};
 
 // Each cursor owns a catalog snapshot. Concurrent refresh cannot invalidate it.
-constexpr size_t column_count = 24;
+constexpr size_t column_count = 26;
 using Row = std::array<std::string, column_count>;
 struct Cursor {
   size_t position = 0, next = 0;
@@ -545,6 +570,7 @@ PSI_table_handle* open_table(PSI_pos** position) {
            installed ? "YES" : "NO",
            info.loaded ? "YES" : "NO",
            version,
+           installed && marina::installed_build(entry) ? "YES" : "NO",
            !info.types.empty()           ? info.types
            : !entry.plugin_types.empty() ? entry.plugin_types
            : entry.kind == "component"   ? "COMPONENT"
@@ -555,9 +581,8 @@ PSI_table_handle* open_table(PSI_pos** position) {
            entry.dependencies,
            entry.kind,
            entry.plugin_names,
-           // Only an exact "certified" counts: anything else, including a
-           // missing field from an older catalog, is reported as unverified.
-           entry.certification == "certified" ? "certified" : "unverified",
+           marina::effective_trust(entry),
+           entry.trust,
            entry.foundry_build == "yes" ? "YES" : "NO"});
     }
     *position = reinterpret_cast<PSI_pos*>(&cursor->position);
@@ -616,12 +641,12 @@ void prepare_table() {
       "ARCHIVE_TYPE VARCHAR(16), ARCHIVE_MEMBER VARCHAR(1024), COMPATIBLE "
       "VARCHAR(3), "
       "INSTALLED VARCHAR(3), LOADED VARCHAR(3), INSTALLED_VERSION "
-      "VARCHAR(255), "
+      "VARCHAR(255), INSTALLED_BUILD VARCHAR(3), "
       "PLUGIN_TYPES VARCHAR(1024), LICENSE VARCHAR(255), MATURITY "
       "VARCHAR(255), "
       "DESCRIPTION VARCHAR(2048), DEPENDENCIES VARCHAR(2048), KIND "
-      "VARCHAR(16), PLUGIN_NAMES VARCHAR(2048), CERTIFICATION VARCHAR(16), "
-      "FOUNDRY_BUILD VARCHAR(3)";
+      "VARCHAR(16), PLUGIN_NAMES VARCHAR(2048), TRUST VARCHAR(16), "
+      "DECLARED_TRUST VARCHAR(16), FOUNDRY_BUILD VARCHAR(3)";
   table.m_ref_length = sizeof(size_t);
   table.m_acl = READONLY;
   table.get_row_count = row_count;
@@ -682,6 +707,85 @@ void refresh_update(MYSQL_THD, SYS_VAR*, void* value, const void* save) {
     sql_error("Refresh failed");
   }
 }
+void refresh_interval_update(MYSQL_THD, SYS_VAR*, void* value,
+                             const void* save) {
+  std::lock_guard<std::mutex> lock(refresher_lock);
+  *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
+  refresher_wake.notify_all();
+}
+void refresher_loop() {
+  auto last = std::chrono::steady_clock::now();
+  std::unique_lock<std::mutex> lock(refresher_lock);
+  while (!refresher_stop) {
+    if (!refresh_interval) {
+      refresher_wake.wait(lock);
+      continue;
+    }
+    auto due = last + std::chrono::seconds(
+                          std::max(refresh_interval, REFRESH_INTERVAL_MIN));
+    if (std::chrono::steady_clock::now() < due) {
+      refresher_wake.wait_until(lock, due);
+      continue;
+    }
+    lock.unlock();
+    try {
+      std::string error;
+      refresh_catalog(&error);  // sets Marina_message either way
+    } catch (...) {
+    }
+    lock.lock();
+    last = std::chrono::steady_clock::now();
+  }
+}
+void start_refresher() {
+  std::lock_guard<std::mutex> lock(refresher_lock);
+  refresher_stop = false;
+  refresher = std::thread(refresher_loop);
+}
+void stop_refresher() {
+  {
+    std::lock_guard<std::mutex> lock(refresher_lock);
+    refresher_stop = true;
+    refresher_wake.notify_all();
+  }
+  if (refresher.joinable())
+    refresher.join();
+}
+// Only MARINA_ADMIN may change how far federated catalogs are trusted.
+int federated_trust_check(MYSQL_THD thd, SYS_VAR*, void* save,
+                          st_mysql_value* value) {
+  try {
+    if (!initializing && !authorized(thd)) {
+      sql_error("MARINA_ADMIN privilege is required");
+      return 1;
+    }
+    long long index = -1;
+    if (value->value_type(value) == MYSQL_VALUE_TYPE_STRING) {
+      char buffer[32];
+      int length = sizeof(buffer);
+      const char* text = value->val_str(value, buffer, &length);
+      std::string token = text ? std::string(text, length) : "";
+      std::transform(token.begin(), token.end(), token.begin(),
+                     [](unsigned char c) { return std::toupper(c); });
+      for (long long i = 0; federated_trust_names[i]; ++i)
+        if (token == federated_trust_names[i])
+          index = i;
+    } else if (value->val_int(value, &index)) {
+      return 1;
+    }
+    if (index < 0 || index >= (long long)federated_trust_typelib.count)
+      return 1;
+    *static_cast<unsigned long*>(save) = (unsigned long)index;
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+}
+void federated_trust_update(MYSQL_THD, SYS_VAR*, void* value,
+                            const void* save) {
+  *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
+  marina::set_trust_policy(*static_cast<const unsigned long*>(save));
+}
 void catalog_conflict_update(MYSQL_THD, SYS_VAR*, void* value,
                              const void* save) {
   *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
@@ -692,11 +796,14 @@ bool register_variables() {
   BOOL_CHECK_ARG(boolean);
   boolean_check_arg_s yes{true}, no{false};
   STR_CHECK_ARG(string);
-  string_check_arg_s file{const_cast<char*>("")};
+  string_check_arg_s file{const_cast<char*>("")},
+      keys_dir{const_cast<char*>("/etc/mysql/marina/trusted.d")};
   using unsigned_long = unsigned long;
   INTEGRAL_CHECK_ARG(unsigned_long);
-  unsigned_long_check_arg_s connect{10, 1, 300, 0}, transfer{120, 1, 3600, 0};
-  ENUM_CHECK_ARG(enum) conflict{REPO_CONFLICT_NEWEST, &catalog_conflict_typelib};
+  unsigned_long_check_arg_s connect{10, 1, 300, 0}, transfer{120, 1, 3600, 0},
+      interval{0, 0, 31536000, 0};
+  ENUM_CHECK_ARG(enum) conflict{REPO_CONFLICT_NEWEST, &catalog_conflict_typelib},
+      trust{0, &federated_trust_typelib};
   auto add = [](const char* name, int flags, const char* description,
                 void* argument, void* storage,
                 mysql_sys_var_check_func check = nullptr,
@@ -732,7 +839,24 @@ bool register_variables() {
              "Name found in several catalogs without a catalog argument: "
              "ERROR requires one, NEWEST picks the highest version, FIRST "
              "picks the first configured catalog",
-             &conflict, &catalog_conflict, nullptr, catalog_conflict_update);
+             &conflict, &catalog_conflict, nullptr, catalog_conflict_update) &&
+         add("refresh_interval",
+             PLUGIN_VAR_LONG | PLUGIN_VAR_UNSIGNED | PLUGIN_VAR_RQCMDARG,
+             "Refresh the catalogs every this many seconds; 0 turns automatic "
+             "refresh off, values below 60 count as 60",
+             &interval, &refresh_interval, nullptr, refresh_interval_update) &&
+         add("trusted_keys_dir",
+             PLUGIN_VAR_STR | PLUGIN_VAR_MEMALLOC | PLUGIN_VAR_READONLY,
+             "Directory of Minisign public keys (*.pub): a federated catalog "
+             "whose key is there keeps its trust labels under "
+             "federated_trust=LOCAL_KEYS",
+             &keys_dir, &trusted_keys_dir) &&
+         add("federated_trust", PLUGIN_VAR_ENUM | PLUGIN_VAR_RQCMDARG,
+             "Trust labels of federated catalogs: LOCAL_KEYS keeps them when "
+             "the catalog's key is in trusted_keys_dir, ALL always, NONE "
+             "never; builds whose label is not kept count as community",
+             &trust, &federated_trust, federated_trust_check,
+             federated_trust_update);
 }
 bool cleanup() {
   // Never unload code while a UDF is in use. Keep remaining registrations
@@ -773,6 +897,7 @@ bool cleanup() {
   return false;
 }
 mysql_service_status_t component_init() {
+  initializing = true;
   try {
     log_bi = mysql_service_log_builtins;
     log_bs = mysql_service_log_builtins_string;
@@ -782,6 +907,7 @@ mysql_service_status_t component_init() {
     privilege_registered = true;
     if (!register_variables())
       throw std::runtime_error("Cannot register variables");
+    initializing = false;
     configure_host();
     prepare_table();
     if (mysql_service_pfs_plugin_table_v1->add_tables(tables, 1))
@@ -815,6 +941,12 @@ mysql_service_status_t component_init() {
       std::string error;
       marina::refresh_catalog(&error);
     }
+    // Read the server variables here: the refresher has no session.
+    {
+      std::lock_guard<std::mutex> lock(settings_lock);
+      configure_host();
+    }
+    start_refresher();
     return 0;
   } catch (const std::exception& failure) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, failure.what());
@@ -827,7 +959,10 @@ mysql_service_status_t component_init() {
 }
 mysql_service_status_t component_deinit() {
   try {
+    stop_refresher();
     const bool failed = cleanup();
+    if (failed)
+      start_refresher();  // the component stays loaded
     return failed ? 1 : 0;
   } catch (...) {
     return 1;

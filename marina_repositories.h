@@ -19,7 +19,21 @@ struct Marina_repository {
   std::string name, url, key;
   // Position of the section's first appearance across the option files.
   size_t order = 0;
+  // A federated catalog's Minisign public key, as listed by the signed
+  // catalog that federates it; configured catalogs use key (a file) instead.
+  std::string public_key = "";
 };
+
+// One entry of a catalog's "federation" list: another catalog, read live,
+// whose builds appear in the catalog "<parent>/<name>".
+struct Repo_federation_member {
+  std::string name, url, key;
+};
+
+// Federated catalogs are followed this many levels deep, and at most this
+// many below one configured catalog.
+#define REPO_FEDERATION_MAX_DEPTH 3
+#define REPO_FEDERATION_MAX_MEMBERS 32
 
 // How to pick a build when a name exists in several catalogs and no catalog
 // was named. Values match the marina.catalog_conflict TYPELIB.
@@ -44,6 +58,124 @@ static bool repo_name_valid(const std::string& s) {
           (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
       return false;
   return true;
+}
+
+// A catalog argument: a configured catalog name, optionally followed by the
+// names of federated catalogs below it, as in "community/lefred".
+static inline bool repo_catalog_valid(const std::string& s) {
+  if (s.empty() || s.size() > 128)
+    return false;
+  for (size_t begin = 0;;) {
+    size_t slash = s.find('/', begin);
+    if (!repo_name_valid(s.substr(begin, slash - begin)))
+      return false;
+    if (slash == std::string::npos)
+      return true;
+    begin = slash + 1;
+  }
+}
+
+// Whether an entry's catalog is `catalog` or a catalog federated below it.
+static inline bool repo_catalog_within(const std::string& entry_catalog,
+                                const std::string& catalog) {
+  return entry_catalog.compare(0, catalog.size(), catalog) == 0 &&
+         (entry_catalog.size() == catalog.size() ||
+          entry_catalog[catalog.size()] == '/');
+}
+
+// A catalog name selects that catalog only, not the catalogs federated below
+// it. A full name is used as given; otherwise a name matching the end of
+// exactly one federated catalog ("lefred" for "community/lefred") stands for
+// it, and several matches are an error.
+template <class Entry>
+static bool repo_resolve_catalog(const std::vector<Entry>& entries,
+                                 const std::string& catalog,
+                                 std::string* resolved, std::string* error) {
+  *resolved = catalog;
+  if (catalog.empty())
+    return true;
+  std::vector<std::string> matches;
+  for (const Entry& entry : entries) {
+    if (entry.catalog == catalog)
+      return true;
+    for (size_t slash = entry.catalog.find('/'); slash != std::string::npos;
+         slash = entry.catalog.find('/', slash + 1))
+      if (entry.catalog.compare(slash + 1, std::string::npos, catalog) == 0) {
+        std::string node = entry.catalog;
+        if (std::find(matches.begin(), matches.end(), node) == matches.end())
+          matches.push_back(node);
+      }
+  }
+  if (matches.size() > 1) {
+    std::string names;
+    for (const std::string& match : matches)
+      names += (names.empty() ? "" : ", ") + match;
+    *error = "Catalog '" + catalog + "' is ambiguous (" + names +
+             "); specify the full catalog name";
+    return false;
+  }
+  if (!matches.empty())
+    *resolved = matches[0];
+  return true;
+}
+
+// A federation list carries only the key line of a Minisign public key.
+static inline bool repo_federation_key_valid(const std::string& key) {
+  if (key.size() != 56)
+    return false;
+  for (unsigned char c : key)
+    if (!isalnum(c) && c != '+' && c != '/')
+      return false;
+  return true;
+}
+
+// Load, live, the catalogs federated by the catalog `parent`. The loader
+// reads one catalog: its builds, and the catalogs it federates in turn. A
+// federated catalog that cannot be read keeps its builds from `previous` and
+// adds a warning; a catalog already on the path is not followed again.
+template <class Entry, class Loader>
+static void repo_load_federation(
+    const std::string& parent,
+    const std::vector<Repo_federation_member>& members,
+    std::vector<std::string>* path, Loader& loader,
+    const std::vector<Entry>& previous, std::vector<Entry>* out,
+    std::vector<std::string>* warnings, unsigned* budget, unsigned depth) {
+  for (const Repo_federation_member& member : members) {
+    std::string full = parent + "/" + member.name;
+    if (std::find(path->begin(), path->end(), member.url) != path->end())
+      continue;
+    if (depth >= REPO_FEDERATION_MAX_DEPTH || !*budget || full.size() > 128) {
+      warnings->push_back("Federated catalog " + full +
+                          " skipped: too many or too deeply nested "
+                          "federated catalogs");
+      continue;
+    }
+    --*budget;
+    Marina_repository repo;
+    repo.name = full;
+    repo.url = member.url;
+    repo.public_key = "untrusted comment: federated catalog " + member.name +
+                      "\n" + member.key + "\n";
+    std::vector<Entry> parsed;
+    std::vector<Repo_federation_member> nested;
+    std::string error;
+    if (!loader(repo, &parsed, &nested, &error)) {
+      warnings->push_back("Federated catalog " + full +
+                          " kept its previous builds: " + error);
+      for (const Entry& entry : previous)
+        if (repo_catalog_within(entry.catalog, full))
+          out->push_back(entry);
+      continue;
+    }
+    for (Entry& entry : parsed) {
+      entry.catalog = full;
+      out->push_back(std::move(entry));
+    }
+    path->push_back(member.url);
+    repo_load_federation(full, nested, path, loader, previous, out, warnings,
+                         budget, depth + 1);
+    path->pop_back();
+  }
 }
 
 static bool repo_read_cnf(const std::string& path,
@@ -168,15 +300,20 @@ static bool repo_read_cnf(const std::string& path,
   return true;
 }
 // Verify each repository against its local trust anchor before publishing
-// entries.
+// entries, then follow the catalogs it federates (see repo_load_federation).
+// The loader returns a catalog's builds and its federation list.
 template <class Entry, class Loader>
-static bool repo_load_entries(const std::vector<Marina_repository>& repos,
-                              std::vector<Entry>* out, Loader loader,
-                              std::string* error) {
+static bool repo_load_entries(
+    const std::vector<Marina_repository>& repos, std::vector<Entry>* out,
+    Loader loader, std::string* error,
+    const std::vector<Entry>& previous = std::vector<Entry>(),
+    std::vector<std::string>* warnings = nullptr) {
   std::vector<Entry> combined;
+  std::vector<std::string> ignored;
   for (const Marina_repository& repo : repos) {
     std::vector<Entry> parsed;
-    if (!loader(repo, &parsed, error)) {
+    std::vector<Repo_federation_member> members;
+    if (!loader(repo, &parsed, &members, error)) {
       *error = "Repository '" + repo.name + "': " + *error;
       return false;
     }
@@ -184,6 +321,10 @@ static bool repo_load_entries(const std::vector<Marina_repository>& repos,
       entry.catalog = repo.name;
       combined.push_back(std::move(entry));
     }
+    std::vector<std::string> path(1, repo.url);
+    unsigned budget = REPO_FEDERATION_MAX_MEMBERS;
+    repo_load_federation(repo.name, members, &path, loader, previous,
+                         &combined, warnings ? warnings : &ignored, &budget, 0);
   }
   out->swap(combined);
   return true;
@@ -244,9 +385,12 @@ static const Entry* repo_select_entry(
     Repo_conflict_policy policy = REPO_CONFLICT_ERROR,
     const std::string& version = "") {
   std::vector<const Entry*> candidates;
-  std::string available;
+  std::string available, within;
+  if (!repo_resolve_catalog(entries, catalog, &within, error))
+    return nullptr;
   for (const Entry& entry : entries) {
-    if (entry.name != name || (!catalog.empty() && entry.catalog != catalog) ||
+    if (entry.name != name ||
+        (!within.empty() && entry.catalog != within) ||
         !compatible(entry))
       continue;
     if (!version.empty() && repo_compare_versions(entry.version, version)) {

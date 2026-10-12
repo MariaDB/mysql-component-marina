@@ -14,8 +14,11 @@ marina.auto_refresh	ON
 marina.catalog_conflict	NEWEST
 marina.config_file	
 marina.connect_timeout	10
+marina.federated_trust	LOCAL_KEYS
 marina.refresh	OFF
+marina.refresh_interval	0
 marina.transfer_timeout	120
+marina.trusted_keys_dir	/etc/mysql/marina/trusted.d
 SHOW GLOBAL STATUS LIKE 'Marina_message';
 Variable_name	Value
 Marina_message	No named repositories configured; add a [marina:name] section
@@ -36,6 +39,7 @@ COMPATIBLE	varchar(3)	YES		NULL
 INSTALLED	varchar(3)	YES		NULL	
 LOADED	varchar(3)	YES		NULL	
 INSTALLED_VERSION	varchar(255)	YES		NULL	
+INSTALLED_BUILD	varchar(3)	YES		NULL	
 PLUGIN_TYPES	varchar(1024)	YES		NULL	
 LICENSE	varchar(255)	YES		NULL	
 MATURITY	varchar(255)	YES		NULL	
@@ -43,7 +47,8 @@ DESCRIPTION	varchar(2048)	YES		NULL
 DEPENDENCIES	varchar(2048)	YES		NULL	
 KIND	varchar(16)	YES		NULL	
 PLUGIN_NAMES	varchar(2048)	YES		NULL	
-CERTIFICATION	varchar(16)	YES		NULL	
+TRUST	varchar(16)	YES		NULL	
+DECLARED_TRUST	varchar(16)	YES		NULL	
 FOUNDRY_BUILD	varchar(3)	YES		NULL	
 SELECT COUNT(*) FROM performance_schema.marina_catalog;
 COUNT(*)
@@ -81,6 +86,25 @@ SET GLOBAL marina.catalog_conflict = DEFAULT;
 SELECT @@marina.catalog_conflict;
 @@marina.catalog_conflict
 NEWEST
+# Federated trust policy is dynamic; the key directory is not
+SET GLOBAL marina.federated_trust = 'all';
+SELECT @@marina.federated_trust;
+@@marina.federated_trust
+ALL
+SET GLOBAL marina.federated_trust = 2;
+SELECT @@marina.federated_trust;
+@@marina.federated_trust
+NONE
+SET GLOBAL marina.federated_trust = 'SOME';
+ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of 'SOME'
+SET GLOBAL marina.federated_trust = 3;
+ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of '3'
+SET GLOBAL marina.federated_trust = DEFAULT;
+SELECT @@marina.federated_trust;
+@@marina.federated_trust
+LOCAL_KEYS
+SET GLOBAL marina.trusted_keys_dir = '/tmp';
+ERROR HY000: Variable 'marina.trusted_keys_dir' is a read only variable
 # Function argument checks
 SELECT marina_install();
 ERROR HY000: Can't initialize function 'marina_install'; Expected name and optional repository name
@@ -105,6 +129,11 @@ SELECT marina_install('uuid_v7@1.0', 'community');
 ERROR HY000: marina UDF failed; No compatible build of 'uuid_v7' version '1.0'
 SELECT marina_uninstall('uuid_v7@1.0');
 ERROR HY000: marina UDF failed; marina_uninstall does not take a version
+# A federated catalog is named below the catalog that lists it
+SELECT marina_install('uuid_v7', 'community/lefred');
+ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+SELECT marina_install('uuid_v7', 'community//lefred');
+ERROR HY000: marina UDF failed; Arguments must be nonempty valid names (at most 128 characters)
 # The internal loader function cannot be called from SQL
 SELECT marina_component_action('install', 'uuid_v7');
 ERROR HY000: Can't initialize function 'marina_component_action'; This function is reserved for Marina's internal session
@@ -119,9 +148,16 @@ SELECT marina_uninstall('uuid_v7');
 ERROR HY000: Can't initialize function 'marina_uninstall'; MARINA_ADMIN privilege is required
 SET GLOBAL marina.refresh = ON;
 ERROR HY000: marina UDF failed; MARINA_ADMIN privilege is required
+SET GLOBAL marina.federated_trust = 'ALL';
+ERROR HY000: marina UDF failed; MARINA_ADMIN privilege is required
 GRANT MARINA_ADMIN ON *.* TO marina_user@localhost;
 SELECT marina_install('uuid_v7');
 ERROR HY000: marina UDF failed; No compatible catalog entry named 'uuid_v7'
+SET GLOBAL marina.federated_trust = 'NONE';
+SELECT @@marina.federated_trust;
+@@marina.federated_trust
+NONE
+SET GLOBAL marina.federated_trust = DEFAULT;
 DROP USER marina_user@localhost;
 REVOKE MARINA_ADMIN ON *.* FROM 'root'@'localhost';
 UNINSTALL COMPONENT 'file://component_marina';
