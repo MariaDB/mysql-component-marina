@@ -25,6 +25,7 @@ Marina_message	No named repositories configured; add a [marina:name] section
 SHOW COLUMNS FROM performance_schema.marina_catalog;
 Field	Type	Null	Key	Default	Extra
 CATALOG	varchar(128)	YES		NULL	
+ORIGIN	varchar(2048)	YES		NULL	
 NAME	varchar(128)	YES		NULL	
 REPOSITORY	varchar(2048)	YES		NULL	
 PLUGIN_VERSION	varchar(255)	YES		NULL	

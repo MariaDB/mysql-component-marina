@@ -538,7 +538,7 @@ Udf udfs[] = {
     {"marina_uninstall", reinterpret_cast<Udf_func_any>(uninstall_udf), false}};
 
 // Each cursor owns a catalog snapshot. Concurrent refresh cannot invalidate it.
-constexpr size_t column_count = 26;
+constexpr size_t column_count = 27;
 using Row = std::array<std::string, column_count>;
 struct Cursor {
   size_t position = 0, next = 0;
@@ -556,6 +556,8 @@ PSI_table_handle* open_table(PSI_pos** position) {
         version = info.version;
       cursor->rows.push_back(
           {entry.catalog,
+           entry.origin.empty() ? std::string()
+                                : entry.origin + " (" + entry.origin_url + ")",
            entry.name,
            entry.repository,
            entry.version,
@@ -634,7 +636,7 @@ void prepare_table() {
   table.m_table_name = "marina_catalog";
   table.m_table_name_length = 16;
   table.m_table_definition =
-      "CATALOG VARCHAR(128), NAME VARCHAR(128), REPOSITORY VARCHAR(2048), "
+      "CATALOG VARCHAR(128), ORIGIN VARCHAR(2048), NAME VARCHAR(128), REPOSITORY VARCHAR(2048), "
       "PLUGIN_VERSION VARCHAR(255), MYSQL_VERSION VARCHAR(255), ARCHITECTURE "
       "VARCHAR(64), "
       "SONAME VARCHAR(128), DOWNLOAD_URL VARCHAR(2048), SHA256 VARCHAR(64), "

@@ -17,6 +17,9 @@ struct Repo_entry {
   // trust is the catalog's own label: verified, screened, community, or
   // commercial.
   std::string trust, foundry_build;
+  // The Marina catalog that first published the build, when this catalog
+  // got it from another one through a Proxy or Cherry pick source.
+  std::string origin, origin_url;
   // The Minisign key line of the federated catalog that signed this entry;
   // empty for a configured catalog.
   std::string signer_key;

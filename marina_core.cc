@@ -475,7 +475,9 @@ static bool parse_catalog(const std::string& json,
         !json_string_field(obj, "certification", &certification, false,
                            error) ||
         !json_string_field(obj, "foundry_build", &e.foundry_build, false,
-                           error))
+                           error) ||
+        !json_string_field(obj, "origin", &e.origin, false, error) ||
+        !json_string_field(obj, "origin_url", &e.origin_url, false, error))
       return false;
     // Catalogs that predate "trust" say "certification": certified reads as
     // verified. Anything else, or nothing, is community.
@@ -861,37 +863,71 @@ static int trust_rank(const std::string& trust) {
   return trust == "verified" ? 2 : trust == "screened" ? 1 : 0;
 }
 
-// "name@verified" asks for the newest compatible verified build,
-// "name@screened" for a screened or verified one; "@certified" is the older
-// spelling of "@verified". The trust is the effective one (trust_of()).
+// The lowest trust a request accepts, from the label that ends its version
+// ("1.2@community", or "community" alone): 2 verified, 1 screened, 0 any.
+// Without a label, verified and commercial builds; "@certified" is the
+// older spelling of "@verified". `version` keeps only the version.
+static int requested_trust(std::string* version, bool* labelled) {
+  size_t at = version->rfind('@');
+  std::string label = at == std::string::npos ? *version : version->substr(at + 1);
+  int required = label == "verified" || label == "certified" ? 2
+                 : label == "screened"                        ? 1
+                 : label == "community"                       ? 0
+                                                              : -1;
+  *labelled = required >= 0;
+  if (!*labelled)
+    return 2;
+  version->erase(at == std::string::npos ? 0 : at);
+  return required;
+}
+
+// Selects the build to install: the newest compatible one, or `version`, at
+// the trust its label asks for. The trust is the effective one (trust_of()).
 static bool catalog_entry(const std::string& name, Repo_entry* selected,
                           std::string* error, const std::string& catalog,
-                          const std::string& version) {
+                          const std::string& requested) {
   std::lock_guard<std::mutex> guard(repo_lock);
+  std::string version = requested;
+  bool labelled;
+  const int required = requested_trust(&version, &labelled);
+  const std::string label = required == 2 ? "verified" : "screened or verified";
   const Repo_entry* entry;
-  const int required = version == "verified" || version == "certified" ? 2
-                       : version == "screened"                         ? 1
-                                                                       : 0;
-  std::vector<Repo_entry> trusted;
-  if (required) {
-    const std::string label =
-        required == 2 ? "verified" : "screened or verified";
-    for (const Repo_entry& e : entries)
-      if (e.name == name && trust_rank(trust_of(e)) >= required)
+  std::vector<Repo_entry> trusted;  // entry may point into it
+  if (version.empty() && required) {
+    bool known = false;
+    for (const Repo_entry& e : entries) {
+      known = known || e.name == name;
+      if (e.name == name && (trust_rank(trust_of(e)) >= required ||
+                             (!labelled && e.trust == "commercial")))
         trusted.push_back(e);
-    if (trusted.empty()) {
-      *error = "No build of '" + name + "' is " + label;
-      return false;
     }
-    entry = repo_select_entry(trusted, name, catalog, compatible, error,
-                              conflict_policy);
-    if (!entry && error->rfind("No compatible catalog entry", 0) == 0)
+    if (!known)
+      return repo_select_entry(entries, name, catalog, compatible, error,
+                               conflict_policy) != NULL;
+    entry = trusted.empty() ? NULL
+                            : repo_select_entry(trusted, name, catalog,
+                                                compatible, error,
+                                                conflict_policy);
+    if (trusted.empty())
+      *error = "No build of '" + name + "' is " + label;
+    else if (!entry && error->rfind("No compatible catalog entry", 0) == 0)
       *error = "No compatible " + label + " build of '" + name + "'" +
                (catalog.empty() ? std::string()
                                 : " in catalog '" + catalog + "'");
+    if (!entry && !labelled)
+      *error += ": add @community to the name to accept any label";
   } else {
     entry = repo_select_entry(entries, name, catalog, compatible, error,
                               conflict_policy, version);
+    if (entry && required && trust_rank(trust_of(*entry)) < required &&
+        (labelled || entry->trust != "commercial")) {
+      *error = "'" + name + "' " + version + " is " + trust_of(*entry) +
+               ", not " + label +
+               (labelled ? std::string()
+                         : ": use '" + name + "@" + version +
+                               "@community' to install it");
+      return false;
+    }
   }
   if (!entry)
     return false;
