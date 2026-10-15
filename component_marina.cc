@@ -97,6 +97,7 @@ TYPE_LIB federated_trust_typelib = {
     "federated_trust_typelib", federated_trust_names, nullptr};
 char* config_file = nullptr;
 char* trusted_keys_dir = nullptr;
+char* license_dir = nullptr;
 bool table_registered = false, status_registered = false,
      privilege_registered = false;
 std::vector<const char*> variables;
@@ -439,6 +440,7 @@ void configure_host() {
   marina::set_conflict_policy(catalog_conflict);
   marina::set_trust_policy(federated_trust);
   marina::set_trusted_keys_dir(trusted_keys_dir ? trusted_keys_dir : "");
+  marina::set_license_dir(license_dir ? license_dir : "");
 }
 bool refresh_catalog(std::string* error) {
   std::lock_guard<std::mutex> lock(settings_lock);
@@ -799,7 +801,8 @@ bool register_variables() {
   boolean_check_arg_s yes{true}, no{false};
   STR_CHECK_ARG(string);
   string_check_arg_s file{const_cast<char*>("")},
-      keys_dir{const_cast<char*>("/etc/mysql/marina/trusted.d")};
+      keys_dir{const_cast<char*>("/etc/mysql/marina/trusted.d")},
+      licenses_dir{const_cast<char*>("/etc/mysql/marina/license.d")};
   using unsigned_long = unsigned long;
   INTEGRAL_CHECK_ARG(unsigned_long);
   unsigned_long_check_arg_s connect{10, 1, 300, 0}, transfer{120, 1, 3600, 0},
@@ -853,6 +856,11 @@ bool register_variables() {
              "whose key is there keeps its trust labels under "
              "federated_trust=LOCAL_KEYS",
              &keys_dir, &trusted_keys_dir) &&
+         add("license_dir",
+             PLUGIN_VAR_STR | PLUGIN_VAR_MEMALLOC | PLUGIN_VAR_READONLY,
+             "Directory of license keys for encrypted builds, one "
+             "<key_id>.key file each, root-owned and closed to other users",
+             &licenses_dir, &license_dir) &&
          add("federated_trust", PLUGIN_VAR_ENUM | PLUGIN_VAR_RQCMDARG,
              "Trust labels of federated catalogs: LOCAL_KEYS keeps them when "
              "the catalog's key is in trusted_keys_dir, ALL always, NONE "

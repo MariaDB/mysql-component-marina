@@ -91,6 +91,7 @@ optional repository argument of the SQL functions.
 | --- | --- | --- |
 | `catalog_url` | yes | HTTPS URL of `catalog.json`. The signature is fetched from the same URL with `.minisig` appended. |
 | `trusted_key_file` | yes | Absolute path of the Minisign public key that must have signed this catalog. |
+| `license_key_file` | no | Absolute path of the license key for this catalog's encrypted builds (see [Encrypted builds](#encrypted-builds)). |
 
 Unlike the MariaDB plugin, the component has no `enabled` option: to disable a
 repository, remove or comment out its section. Unknown options inside a
@@ -212,6 +213,30 @@ so anyone who looks it up can install it. It makes installing a commercial
 build a deliberate choice, not a licence check. A name without a label
 accepts commercial builds; `@verified` and `@screened` never pick one.
 
+#### Encrypted builds
+
+A vendor can also encrypt a commercial build (`encryption`, `key_id` and
+`plain_sha256` in its catalog entry). Installing or updating it then needs the
+vendor's license key: a file of 64 hexadecimal digits, root-owned and closed
+to other users (mode `0640` or stricter). The module looks for it in the
+catalog's `license_key_file`, then as `<key_id>.key` in `marina.license_dir`:
+
+```bash
+install -o root -g mysql -m 0640 disks.key /etc/mysql/marina/license.d/da19e532a98f8a52.key
+```
+
+The module checks the encrypted file's `sha256`, decrypts it in memory with
+AES-256-GCM, which rejects a wrong key or a modified file, checks
+`plain_sha256`, and installs the plugin as usual. Without the key:
+
+```text
+License key da19e532a98f8a52 of 'disks' is not present: add /etc/mysql/marina/license.d/da19e532a98f8a52.key
+```
+
+A federated catalog has no `[marina:NAME]` section, so its keys go in
+`marina.license_dir`. The key is never an SQL argument, so it stays out of the logs. See
+[Encrypted commercial plugins](https://github.com/MariaDB/marina-server/blob/main/docs/encrypted-plugins.md) for the vendor side and the file format.
+
 ## SQL reference
 
 ### `performance_schema.marina_catalog`
@@ -239,7 +264,7 @@ query reads a consistent snapshot of the catalog.
 | `PLUGIN_TYPES` | For loaded traditional plugins, the types the server reports; otherwise the catalog's types (e.g. `FUNCTION` for a component registering SQL functions). `COMPONENT` when the catalog gives none for a component. |
 | `LICENSE`, `MATURITY` | From the loaded library when available, otherwise from the catalog. |
 | `DESCRIPTION` | Catalog description. |
-| `DEPENDENCIES` | Runtime dependencies to install separately. |
+| `DEPENDENCIES` | Runtime dependencies to install separately. A catalog component or plugin named here must be loaded first (see [Dependencies](#how-operations-work)). |
 | `KIND` | `component` or `plugin`. |
 | `PLUGIN_NAMES` | For traditional plugins, the names passed to `INSTALL PLUGIN`. |
 | `TRUST` | `verified`, `screened`, `community`, or `commercial`: the build's trust label as it counts on this server. A federated catalog's label counts only as `marina.federated_trust` allows; otherwise this is `community`. `commercial` always counts. See [Trust labels of federated catalogs](#trust-labels-of-federated-catalogs). |
@@ -338,6 +363,7 @@ restart.
 | `marina.catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the name (or the requested `name@version`) has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
 | `marina.federated_trust` | `LOCAL_KEYS` | Whose trust labels federated catalogs keep: `LOCAL_KEYS` when the catalog's key is in `marina.trusted_keys_dir`, `ALL` always, `NONE` never. A label not kept counts as `community`. Takes effect at once. Setting it requires `MARINA_ADMIN` as well as `SYSTEM_VARIABLES_ADMIN` (or `SUPER`). |
 | `marina.trusted_keys_dir` | `/etc/mysql/marina/trusted.d` | Directory of Minisign public keys (`*.pub`, root-owned) whose federated catalogs keep their trust labels under `LOCAL_KEYS`. Read at each refresh. Empty means none. |
+| `marina.license_dir` | `/etc/mysql/marina/license.d` | Directory of license keys for encrypted builds, one `<key_id>.key` file each (root-owned, closed to other users). Read at each install or update. Read-only. |
 
 With `NEWEST`, any trusted catalog can take over a name by publishing a higher
 version. Use `ERROR` or `FIRST` when catalogs from different publishers are
@@ -380,6 +406,21 @@ unloaded.
 **Uninstall.** Only libraries installed by Marina from the same catalog can be
 uninstalled. The component or plugins are unloaded if loaded, then the library
 and its metadata file are removed.
+
+**Dependencies.** `marina_install` and `marina_update` refuse a build while a
+catalog plugin named in its `DEPENDENCIES` is not loaded, or is loaded in a
+version that doesn't match, before anything is downloaded, for example
+`profiler_memory requires profiler, which is not installed: install profiler
+first` or `profiler_new requires profiler>0.1.0, but profiler 0.1.0 is
+installed: update profiler first`. Marina does not install dependencies
+itself. The comma-separated items of `DEPENDENCIES` that are plugin names
+count, each with an optional constraint: `profiler`, `profiler>0.1.0`,
+`profiler>=0.1.0`, `profiler<2.1.0`, `profiler<=2.1.0`, or `profiler=0.1.0`.
+Repeat a name for a range (`profiler>=0.1.0, profiler<2.0`). The version
+checked is the one Marina recorded at install, else the loaded library's.
+Other text, such as `libcurl 7.68 or later`, and names no catalog lists, such
+as a component the server ships, are not checked. `marina_uninstall` is
+refused while a loaded plugin requires the one being removed.
 
 The plugin's install and usage messages from the catalog are appended to the
 result of `marina_install` and `marina_update`. Marina never manages

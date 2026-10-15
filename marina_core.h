@@ -4,6 +4,7 @@
 
 #pragma once
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 namespace marina {
@@ -20,6 +21,10 @@ struct Repo_entry {
   // The Marina catalog that first published the build, when this catalog
   // got it from another one through a Proxy or Cherry pick source.
   std::string origin, origin_url;
+  // An encrypted build: encryption names the cipher ("aes-256-gcm"), key_id
+  // the license key it needs, and plain_sha256 the checksum of the decrypted
+  // download; sha256 is the checksum of the encrypted file.
+  std::string encryption, key_id, plain_sha256;
   // The Minisign key line of the federated catalog that signed this entry;
   // empty for a configured catalog.
   std::string signer_key;
@@ -61,6 +66,12 @@ void set_conflict_policy(unsigned long policy);
 void set_trust_policy(unsigned long policy);
 // The directory of Minisign public keys (*.pub) read at each refresh.
 void set_trusted_keys_dir(const std::string& dir);
+// The directory of license keys for encrypted builds, one "<key_id>.key"
+// file per key, read at each install or update.
+void set_license_dir(const std::string& dir);
+// License keys held in memory, by key_id (the raw 32-byte key), used before
+// any key file; an agent sets the ones its task carries, then clears them.
+void set_license_keys(const std::map<std::string, std::string>& keys);
 // The trust label shown and used for `entry`: its catalog's own label, or
 // "community" when the federated-trust policy does not accept it.
 std::string effective_trust(const Repo_entry& entry);

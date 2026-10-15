@@ -6,6 +6,7 @@
 #include <curl/curl.h>
 #include <archive.h>
 #include <archive_entry.h>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -54,6 +55,10 @@ enum Trust_policy { TRUST_LOCAL_KEYS, TRUST_ALL, TRUST_NONE };
 static Trust_policy trust_policy = TRUST_LOCAL_KEYS;
 static std::string trusted_keys_dir;
 static std::set<std::string> trusted_keys;
+// Where license keys are looked up (set_license_dir()), and the keys an
+// agent task carries (set_license_keys()).
+static std::string license_dir;
+static std::map<std::string, std::string> license_keys;
 
 static void set_message(const std::string& s) {
   std::lock_guard<std::mutex> guard(repo_lock);
@@ -477,8 +482,23 @@ static bool parse_catalog(const std::string& json,
         !json_string_field(obj, "foundry_build", &e.foundry_build, false,
                            error) ||
         !json_string_field(obj, "origin", &e.origin, false, error) ||
-        !json_string_field(obj, "origin_url", &e.origin_url, false, error))
+        !json_string_field(obj, "origin_url", &e.origin_url, false, error) ||
+        !json_string_field(obj, "encryption", &e.encryption, false, error) ||
+        !json_string_field(obj, "key_id", &e.key_id, false, error) ||
+        !json_string_field(obj, "plain_sha256", &e.plain_sha256, false,
+                           error))
       return false;
+    // An unknown cipher is reported when the build is installed.
+    if (!e.encryption.empty() &&
+        (e.key_id.size() != 16 ||
+         e.key_id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+         !valid_sha256(e.plain_sha256))) {
+      *error = "Invalid key_id or plain_sha256 in encrypted catalog entry " +
+               e.name;
+      return false;
+    }
+    std::transform(e.plain_sha256.begin(), e.plain_sha256.end(),
+                   e.plain_sha256.begin(), ::tolower);
     // Catalogs that predate "trust" say "certification": certified reads as
     // verified. Anything else, or nothing, is community.
     if (e.trust.empty() && certification == "certified")
@@ -795,6 +815,180 @@ static std::string sha256_hex(const std::string& data) {
   return result;
 }
 
+// An encrypted build (encryption "aes-256-gcm") downloads as
+//   "MARINAE1" | key_id (8) | plain_sha256 (32) | nonce (12) | ciphertext | tag
+// with the first 60 bytes authenticated too. A license key is 32 bytes kept
+// as 64 hex digits; its key_id is the first 8 bytes of its SHA-256, in hex.
+static const char encrypted_magic[] = "MARINAE1";
+static const size_t encrypted_header = 60, encrypted_tag = 16;
+
+static std::string hex_string(const std::string& bytes) {
+  static const char hex[] = "0123456789abcdef";
+  std::string result;
+  for (unsigned char c : bytes) {
+    result += hex[c >> 4];
+    result += hex[c & 15];
+  }
+  return result;
+}
+
+static std::string license_key_id(const std::string& key) {
+  return sha256_hex(key).substr(0, 16);
+}
+
+// Reads a license key file: root-owned, like trusted_key_file, and closed to
+// other users since it is a secret.
+static bool read_license_key(const std::string& path, std::string* key,
+                             std::string* error) {
+  int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    *error = "Cannot open license key " + path + ": " + strerror(errno);
+    return false;
+  }
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      st.st_size > 4096) {
+    close(fd);
+    *error = "License key " + path + " must be a regular file under 4 KiB";
+    return false;
+  }
+  if (st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IRWXO))) {
+    close(fd);
+    *error = "License key " + path +
+             " must be root-owned and closed to other users (mode 0640 or "
+             "stricter)";
+    return false;
+  }
+  char buffer[4096];
+  ssize_t n;
+  do
+    n = read(fd, buffer, sizeof(buffer));
+  while (n < 0 && errno == EINTR);
+  close(fd);
+  std::string text = repo_trim(std::string(buffer, n > 0 ? (size_t)n : 0));
+  OPENSSL_cleanse(buffer, sizeof(buffer));
+  bool valid = text.size() == 64 &&
+               text.find_first_not_of("0123456789abcdefABCDEF") ==
+                   std::string::npos;
+  key->assign(32, '\0');
+  for (size_t i = 0; valid && i < 32; ++i)
+    (*key)[i] = (char)std::stoi(text.substr(i * 2, 2), nullptr, 16);
+  OPENSSL_cleanse(&text[0], text.size());
+  if (!valid) {
+    *error = "License key " + path + " must hold 64 hexadecimal digits";
+    return false;
+  }
+  return true;
+}
+
+// The license key `e` needs: one an agent task carries, the catalog's
+// license_key_file, or "<key_id>.key" in license_dir.
+static bool license_key_for(const Repo_entry& e, std::string* key,
+                            std::string* error) {
+  std::string dir;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    auto held = license_keys.find(e.key_id);
+    if (held != license_keys.end()) {
+      *key = held->second;
+      return true;
+    }
+    dir = license_dir;
+  }
+  std::string other;
+  std::vector<Marina_repository> repos;
+  std::string ignored;
+  if (configured_repositories(&repos, &ignored))
+    for (const Marina_repository& repo : repos)
+      if (repo.name == e.catalog && !repo.license_key.empty()) {
+        if (!read_license_key(repo.license_key, key, error))
+          return false;
+        if (license_key_id(*key) == e.key_id)
+          return true;
+        other = "; license_key_file " + repo.license_key + " holds key " +
+                license_key_id(*key);
+      }
+  if (!dir.empty()) {
+    const std::string path = dir + "/" + e.key_id + ".key";
+    struct stat st;
+    if (!lstat(path.c_str(), &st)) {
+      if (!read_license_key(path, key, error))
+        return false;
+      if (license_key_id(*key) == e.key_id)
+        return true;
+      other = "; " + path + " holds key " + license_key_id(*key);
+    }
+  }
+  OPENSSL_cleanse(&(*key)[0], key->size());
+  // A federated catalog has no [marina:...] section: only the directory.
+  const std::string file =
+      (dir.empty() ? "license_dir" : dir) + "/" + e.key_id + ".key";
+  *error = "License key " + e.key_id + " of '" + e.name + "' is not present: " +
+           (e.catalog.find('/') == std::string::npos
+                ? "set license_key_file in [marina:" + e.catalog + "] or add " +
+                      file
+                : "add " + file) +
+           other;
+  return false;
+}
+
+// Replaces an encrypted download with the plugin it holds, after checking
+// the license key, the GCM tag, and plain_sha256.
+static bool decrypt_download(const Repo_entry& e, std::string* data,
+                             std::string* error) {
+  if (e.encryption.empty())
+    return true;
+  if (e.encryption != "aes-256-gcm") {
+    *error = "'" + e.name + "' is encrypted with " + e.encryption +
+             ", which this Marina version does not support";
+    return false;
+  }
+  if (data->size() < encrypted_header + encrypted_tag ||
+      data->compare(0, 8, encrypted_magic) != 0 ||
+      hex_string(data->substr(8, 8)) != e.key_id) {
+    *error = "The download of '" + e.name +
+             "' is not encrypted for license key " + e.key_id;
+    return false;
+  }
+  std::string key;
+  if (!license_key_for(e, &key, error))
+    return false;
+  const unsigned char* in = reinterpret_cast<const unsigned char*>(data->data());
+  const size_t length = data->size() - encrypted_header - encrypted_tag;
+  std::string plain(length, '\0');
+  unsigned char* out = reinterpret_cast<unsigned char*>(&plain[0]);
+  int n = 0;
+  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+  bool ok =
+      ctx &&
+      EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) ==
+          1 &&
+      EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+      EVP_DecryptInit_ex(ctx, nullptr, nullptr,
+                         reinterpret_cast<const unsigned char*>(key.data()),
+                         in + 48) == 1 &&
+      EVP_DecryptUpdate(ctx, nullptr, &n, in, (int)encrypted_header) == 1 &&
+      (length == 0 || EVP_DecryptUpdate(ctx, out, &n, in + encrypted_header,
+                                        (int)length) == 1) &&
+      EVP_CIPHER_CTX_ctrl(
+          ctx, EVP_CTRL_GCM_SET_TAG, (int)encrypted_tag,
+          const_cast<unsigned char*>(in + encrypted_header + length)) == 1 &&
+      EVP_DecryptFinal_ex(ctx, out + n, &n) == 1;
+  EVP_CIPHER_CTX_free(ctx);
+  OPENSSL_cleanse(&key[0], key.size());
+  if (!ok) {
+    *error = "Cannot decrypt '" + e.name +
+             "': the license key does not fit or the file was modified";
+    return false;
+  }
+  if (sha256_hex(plain) != e.plain_sha256) {
+    *error = "Decrypted file does not match plain_sha256";
+    return false;
+  }
+  data->swap(plain);
+  return true;
+}
+
 static bool write_plugin(const Repo_entry& e, const std::string& data,
                          std::string* error) {
   std::string final_path = host.plugin_dir + "/" + e.soname;
@@ -1059,12 +1253,112 @@ static bool managed(const Repo_entry& entry, std::string* error) {
   return true;
 }
 
+// Whether a build of the catalog plugin `name` is loaded, and its version:
+// the one Marina recorded when it installed it, else the loaded library's.
+static bool catalog_plugin_loaded(const std::string& name,
+                                  std::string* version) {
+  std::vector<std::string> sonames;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (const Repo_entry& e : entries)
+      if (e.name == name &&
+          std::find(sonames.begin(), sonames.end(), e.soname) == sonames.end())
+        sonames.push_back(e.soname);
+  }
+  for (const std::string& soname : sonames)
+    if (loaded_version(soname, version)) {
+      std::string installed;
+      if (read_installed_version(soname, &installed))
+        *version = installed;
+      return true;
+    }
+  return false;
+}
+
+// Refuses to install or update `entry` while a catalog plugin its
+// dependencies name is not loaded, or is loaded in a version that doesn't
+// meet a constraint ("profiler>0.1.0"). A name no catalog has, such as a
+// component the server ships, is not checked.
+static bool require_dependencies(const Repo_entry& entry, std::string* error) {
+  std::vector<Repo_dependency> dependencies =
+      repo_dependencies(entry.dependencies, entry.name);
+  std::vector<std::string> names, problems;
+  std::string missing, missing_names;
+  size_t count = 0;
+  for (const Repo_dependency& dependency : dependencies)
+    if (std::find(names.begin(), names.end(), dependency.name) == names.end())
+      names.push_back(dependency.name);
+  for (const std::string& name : names) {
+    bool listed = false;
+    {
+      std::lock_guard<std::mutex> guard(repo_lock);
+      for (const Repo_entry& e : entries)
+        listed = listed || e.name == name;
+    }
+    if (!listed)
+      continue;
+    std::string text, version;
+    bool matches = true;
+    for (const Repo_dependency& dependency : dependencies)
+      if (dependency.name == name)
+        text += (text.empty() ? "" : ", ") + repo_dependency_text(dependency);
+    bool loaded = catalog_plugin_loaded(name, &version);
+    for (const Repo_dependency& dependency : dependencies)
+      if (dependency.name == name)
+        matches = matches && repo_dependency_matches(dependency, version);
+    if (!loaded) {
+      missing += (missing.empty() ? "" : ", ") + text;
+      missing_names += (missing_names.empty() ? "" : ", ") + name;
+      ++count;
+    } else if (!matches) {
+      problems.push_back(entry.name + " requires " + text + ", but " + name +
+                         " " + version + " is installed: update " + name +
+                         " first");
+    }
+  }
+  if (!missing.empty())
+    problems.insert(problems.begin(),
+                    entry.name + " requires " + missing + ", which " +
+                        (count == 1 ? "is" : "are") +
+                        " not installed: install " + missing_names + " first");
+  if (problems.empty())
+    return true;
+  *error = problems[0];
+  for (size_t i = 1; i < problems.size(); ++i)
+    *error += "; " + problems[i];
+  return false;
+}
+
+// Refuses to uninstall `name` while a loaded catalog plugin requires it.
+static bool require_no_dependents(const std::string& name, std::string* error) {
+  std::vector<std::string> dependents;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    for (const Repo_entry& e : entries)
+      for (const Repo_dependency& dependency :
+           repo_dependencies(e.dependencies, e.name))
+        if (dependency.name == name &&
+            std::find(dependents.begin(), dependents.end(), e.name) ==
+                dependents.end())
+          dependents.push_back(e.name);
+  }
+  std::string version;
+  for (const std::string& dependent : dependents)
+    if (catalog_plugin_loaded(dependent, &version)) {
+      *error = dependent + " requires " + name + ": uninstall " + dependent +
+               " first";
+      return false;
+    }
+  return true;
+}
+
 static bool install(const std::string& name, std::string* error,
                     std::string* notice, const std::string& catalog,
                     const std::string& version) {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog, version))
+  if (!catalog_entry(name, &selected, error, catalog, version) ||
+      !require_dependencies(selected, error))
     return false;
 
   std::string path = host.plugin_dir + "/" + selected.soname;
@@ -1121,6 +1415,8 @@ static bool install(const std::string& name, std::string* error,
     *error = "SHA-256 mismatch; downloaded file was not installed";
     return false;
   }
+  if (!decrypt_download(selected, &data, error))
+    return false;
   std::string payload;
   if (!plugin_payload(selected, data, &payload, error))
     return false;
@@ -1154,6 +1450,8 @@ static bool install(const std::string& name, std::string* error,
 static bool uninstall(const std::string& name, std::string* error,
                       std::string* notice, const std::string& catalog = "") {
   std::lock_guard<std::mutex> operation_guard(operation_lock);
+  if (!require_no_dependents(name, error))
+    return false;
   std::vector<Repo_entry> matches;
   {
     std::lock_guard<std::mutex> guard(repo_lock);
@@ -1252,7 +1550,8 @@ static bool update(const std::string& name, std::string* error,
   if (catalog.empty())
     catalog = installed_from(name);
   Repo_entry selected;
-  if (!catalog_entry(name, &selected, error, catalog, version))
+  if (!catalog_entry(name, &selected, error, catalog, version) ||
+      !require_dependencies(selected, error))
     return false;
   if (!managed(selected, error))
     return false;
@@ -1297,6 +1596,8 @@ static bool update(const std::string& name, std::string* error,
     *error = "SHA-256 mismatch; the installed plugin was not changed";
     return false;
   }
+  if (!decrypt_download(selected, &data, error))
+    return false;
   std::string payload;
   if (!plugin_payload(selected, data, &payload, error))
     return false;
@@ -1374,6 +1675,16 @@ void set_trust_policy(unsigned long policy) {
 void set_trusted_keys_dir(const std::string& dir) {
   std::lock_guard<std::mutex> lock(repo_lock);
   trusted_keys_dir = dir;
+}
+void set_license_dir(const std::string& dir) {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  license_dir = dir;
+}
+void set_license_keys(const std::map<std::string, std::string>& keys) {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  for (auto& held : license_keys)
+    OPENSSL_cleanse(&held.second[0], held.second.size());
+  license_keys = keys;
 }
 std::string effective_trust(const Repo_entry& entry) {
   std::lock_guard<std::mutex> lock(repo_lock);
