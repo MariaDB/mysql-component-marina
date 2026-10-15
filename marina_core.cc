@@ -1280,6 +1280,12 @@ static bool catalog_plugin_loaded(const std::string& name,
 // meet a constraint ("profiler>0.1.0"). A name no catalog has, such as a
 // component the server ships, is not checked.
 static bool require_dependencies(const Repo_entry& entry, std::string* error) {
+  std::string invalid = repo_invalid_dependency(entry.dependencies);
+  if (!invalid.empty()) {
+    *error = entry.name + " has an invalid dependency \"" + invalid +
+             "\": its catalog must correct it before it can be installed";
+    return false;
+  }
   std::vector<Repo_dependency> dependencies =
       repo_dependencies(entry.dependencies, entry.name);
   std::vector<std::string> names, problems;
