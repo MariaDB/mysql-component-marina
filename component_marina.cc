@@ -91,7 +91,7 @@ TYPE_LIB catalog_conflict_typelib = {
     "catalog_conflict_typelib", catalog_conflict_names, nullptr};
 // How federated catalogs' trust labels are read; see marina::set_trust_policy.
 unsigned long federated_trust = 0;
-const char* federated_trust_names[] = {"LOCAL_KEYS", "ALL", "NONE", nullptr};
+const char* federated_trust_names[] = {"LOCAL_KEYS", "NONE", nullptr};
 TYPE_LIB federated_trust_typelib = {
     sizeof(federated_trust_names) / sizeof(federated_trust_names[0]) - 1,
     "federated_trust_typelib", federated_trust_names, nullptr};
@@ -852,8 +852,9 @@ bool register_variables() {
              &interval, &refresh_interval, nullptr, refresh_interval_update) &&
          add("trusted_keys_dir",
              PLUGIN_VAR_STR | PLUGIN_VAR_MEMALLOC | PLUGIN_VAR_READONLY,
-             "Directory of Minisign public keys (*.pub): a federated catalog "
-             "whose key is there keeps its trust labels under "
+             "Directory of Minisign public keys (*.pub), each trusted as its "
+             ".trust file says (verified without one): a federated catalog "
+             "whose key is there keeps its trust labels that far under "
              "federated_trust=LOCAL_KEYS",
              &keys_dir, &trusted_keys_dir) &&
          add("license_dir",
@@ -862,9 +863,10 @@ bool register_variables() {
              "<key_id>.key file each, root-owned and closed to other users",
              &licenses_dir, &license_dir) &&
          add("federated_trust", PLUGIN_VAR_ENUM | PLUGIN_VAR_RQCMDARG,
-             "Trust labels of federated catalogs: LOCAL_KEYS keeps them when "
-             "the catalog's key is in trusted_keys_dir, ALL always, NONE "
-             "never; builds whose label is not kept count as community",
+             "Trust labels of federated catalogs: LOCAL_KEYS keeps them as "
+             "far as the local trust of the catalog's key in trusted_keys_dir "
+             "goes, NONE never; builds whose label is not kept count as "
+             "community",
              &trust, &federated_trust, federated_trust_check,
              federated_trust_update);
 }

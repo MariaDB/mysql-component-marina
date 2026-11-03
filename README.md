@@ -15,7 +15,9 @@ SELECT marina_install('uuid_v7');
 
 Every catalog is verified with Minisign against a public key you trust locally,
 and every download is checked against the SHA-256 recorded in that signed
-catalog before anything is written to the plugin directory.
+catalog. The server never writes into its plugin directory itself:
+`marina_tool` verifies each build's own signature and installs all of it (see
+[The installer](#the-installer-marina_tool)).
 
 Catalog entries can be either:
 
@@ -25,7 +27,8 @@ Catalog entries can be either:
 | traditional MySQL plugin (`kind: "plugin"`) | `INSTALL PLUGIN ... SONAME` | `plugin_names`: the comma-separated plugin names to install |
 
 Catalogs are typically published by Marina Server,
-but any HTTPS location serving a signed `catalog.json` works. The same catalog
+but any HTTP or HTTPS location serving a signed `catalog.json` works (the
+signature, not the transport, is what Marina trusts). The same catalog
 can serve MariaDB and MySQL builds side by side.
 
 > **Status:** early development (`0.2.1`). Only MySQL builds from a catalog are
@@ -40,6 +43,17 @@ can serve MariaDB and MySQL builds side by side.
 
    ```sql
    SELECT @@plugin_dir;
+   ```
+
+
+   Then install `marina_tool`, which writes into the plugin directory for it
+   (see [The installer](#the-installer-marina_tool)):
+
+   ```sh
+   PLUGIN_DIR=/usr/lib64/mysql/plugin   # the value of @@plugin_dir
+   sudo install -o root -g root -m 0755 component_marina.so "$PLUGIN_DIR/"
+   sudo install -d -o mysql -g root -m 0700 "$PLUGIN_DIR/marina_tool_dir"
+   sudo install -o root -g root -m 4755 marina_tool "$PLUGIN_DIR/marina_tool_dir/"
    ```
 
 2. **Trust a catalog.** Obtain the catalog's Minisign public key through a
@@ -89,8 +103,8 @@ optional repository argument of the SQL functions.
 
 | Option | Required | Meaning |
 | --- | --- | --- |
-| `catalog_url` | yes | HTTPS URL of `catalog.json`. The signature is fetched from the same URL with `.minisig` appended. |
-| `trusted_key_file` | yes | Absolute path of the Minisign public key that must have signed this catalog. |
+| `catalog_url` | yes | `http://` or `https://` URL of `catalog.json`. The signature is fetched from the same URL with `.minisig` appended. |
+| `trusted_key_file` | yes, unless built in | Absolute path of the Minisign public key that must have signed this catalog. Without it, the catalog is verified with the MariaDB key built into Marina (see `MARINA_BUILTIN_KEY_FILE`). |
 | `license_key_file` | no | Absolute path of the license key for this catalog's encrypted builds (see [Encrypted builds](#encrypted-builds)). |
 
 Unlike the MariaDB plugin, the component has no `enabled` option: to disable a
@@ -131,7 +145,7 @@ takes effect after the next `SET GLOBAL marina.refresh = ON`.
 ### Federated catalogs
 
 A signed catalog can list other catalogs in a `federation` list, each with its
-HTTPS URL and Minisign public key. On refresh, Marina reads those catalogs
+URL and Minisign public key. On refresh, Marina reads those catalogs
 live, from their own URLs, and verifies each one with the key that the listing
 catalog signed. No key file is configured for them. Their builds appear in the
 catalog `<name>/<member>`: with `[marina:community]` configured and
@@ -157,32 +171,53 @@ SELECT marina_install('vmstat', 'community/lefred');
 SELECT marina_install('vmstat@1.2', 'lefred');
 ```
 
-#### Trust labels of federated catalogs
+#### Trust is decided locally
 
 Every build carries a trust label set by its catalog's staff: `verified`,
-`screened`, `community`, or `commercial`. The key listed by the federating catalog proves
-that a federated build really comes from that catalog; it does not mean you
-accept that catalog's judgement of what is verified. `marina.federated_trust`
-decides:
+`screened`, `community`, or `commercial`. A label is its publisher's
+suggestion. It counts only as far as you, the administrator, trust the key
+that signed the catalog:
 
-| Value | A federated catalog's labels are kept... |
-| --- | --- |
-| `LOCAL_KEYS` (default) | ...when its Minisign public key is also in `marina.trusted_keys_dir` (default `/etc/mysql/marina/trusted.d`, the same folder `component_marina_agent` uses). |
-| `ALL` | ...always. |
-| `NONE` | ...never. |
+- A configured catalog's labels count up to the trust of its
+  `trusted_key_file`: `verified`, unless a `.trust` file next to it lowers it
+  (see below). With `screened` in `/etc/mysql/catalog.trust`, next to
+  `/etc/mysql/catalog.pub`, its `verified` builds count as `screened`.
+- A federated catalog's labels count only when its own Minisign public key is
+  in `marina.trusted_keys_dir` (default `/etc/mysql/marina/trusted.d`, the
+  same folder `component_marina_agent` uses), up to the trust that key is
+  given there. The key listed by the federating catalog proves that a
+  federated build really comes from that catalog; it does not mean you accept
+  that catalog's judgement of what is verified.
 
-A build whose label is not kept counts as `community`, in the `TRUST` column
-and when installing: a federated `verified` build whose key you don't trust
-needs `@community`. The labels of the catalogs you configure
-always count. Only the catalog that set the label matters: for
-`community/lefred/partner`, partner's key is enough.
+A build counts as the lower of its label and its key's trust, in the `TRUST`
+column and when installing: a federated `verified` build whose key you don't
+trust counts as `community`, and needs `@community`. Only the catalog that set
+the label matters: for `community/lefred/partner`, partner's key is enough.
+With `marina.federated_trust=NONE`, no federated catalog's labels count.
 
 To accept partner's labels, install its public key next to the others, with
-the same ownership rules as `trusted_key_file`, then refresh:
+the same ownership rules as `trusted_key_file`, then refresh. A `<name>.trust`
+file next to `<name>.pub`, containing `verified`, `screened`, or `community`,
+sets how far the key is trusted; without one, it is trusted as `verified`:
 
 ```sh
 sudo install -d -o root -g root -m 0755 /etc/mysql/marina/trusted.d
 sudo install -o root -g root -m 0644 partner.pub /etc/mysql/marina/trusted.d/partner.pub
+echo screened | sudo tee /etc/mysql/marina/trusted.d/partner.trust
+```
+
+A federated catalog whose key you have not installed has no builds
+`marina_tool` will install, unless the key of the `[marina:NAME]` catalog
+above it opts in: a second line `federated community` in that key's `.trust`
+file lets every catalog it federates, at any depth, install its builds as
+`community`, whatever their label, with the limits of a build below
+`verified`. The tool then verifies the chain of signed catalogs from that key
+down to the build's catalog itself. Install them with `@community`, as any
+community build. For a section whose `trusted_key_file` is
+`/etc/mysql/catalog.pub`:
+
+```sh
+printf 'verified\nfederated community\n' | sudo tee /etc/mysql/catalog.trust
 ```
 
 ```sql
@@ -191,12 +226,16 @@ SELECT CATALOG, NAME, TRUST, DECLARED_TRUST FROM performance_schema.marina_catal
 ```
 
 The directory is read at each refresh: every `*.pub` file in it counts, by its
-key, whatever its name. A key file that is not root-owned, or is group- or
-world-writable, is skipped and named in `Marina_message`.
+key, whatever its name. A key file, or its `.trust` file, that is not
+root-owned, or is group- or world-writable, is skipped and named in
+`Marina_message`; so is a key whose `.trust` file holds anything else. The
+MariaDB key built into Marina, if any, counts as installed there, as
+`verified`.
 
 #### Commercial builds
 
-A `commercial` label always counts, whatever `marina.federated_trust` says,
+A `commercial` label always counts, whatever the key's trust or
+`marina.federated_trust` says,
 and limits who can install the build: only servers where the public key of
 its catalog is present. A configured catalog's key always is (its
 `trusted_key_file`); a federated catalog's key must be in
@@ -237,6 +276,68 @@ A federated catalog has no `[marina:NAME]` section, so its keys go in
 `marina.license_dir`. The key is never an SQL argument, so it stays out of the logs. See
 [Encrypted commercial plugins](https://github.com/MariaDB/marina-server/blob/main/docs/encrypted-plugins.md) for the vendor side and the file format.
 
+## The installer, `marina_tool`
+
+`mysqld` must never be able to write into its plugin directory: anyone who
+took control of the server, through SQL or a bug, could otherwise plant a
+library that every later start would load. So the plugin directory stays owned
+by root and read-only for the server's user, and the only part of the component
+that writes there is `marina_tool`, a small executable started with
+`posix_spawn()`, as MariaDB's `auth_pam` starts `auth_pam_tool`. It is the
+same tool for all four Marina modules, MariaDB and MySQL; `tool/` is a copy of
+[mariadb-plugin-marina](https://github.com/MariaDB/mariadb-plugin-marina)'s,
+built with the component:
+
+| Path | Owner and mode |
+| --- | --- |
+| `<plugin_dir>` | `root:root`, `0755` |
+| `<plugin_dir>/marina_tool_dir` | the server's user (`mysql`), `0700`: no other user can run the tool |
+| `<plugin_dir>/marina_tool_dir/marina_tool` | `root:root`, `4755` (set-user-ID root) |
+
+The component downloads the build, checks its `sha256`, and decrypts it when
+it is encrypted. It leaves the file and the build's `build_signature` from the
+catalog in `marina_tool_dir`, and runs
+`marina_tool install FILE KEY SIGNATURE --catalog=NAME`, with the key file of
+the catalog that lists the build: the `trusted_key_file` of its
+`[marina:NAME]` section, or the key of a federated catalog in
+`marina.trusted_keys_dir`. The tool trusts nothing the server says:
+
+- It reads the key only from a root-owned file under `/etc` (or, for a
+  tarball install whose plugin directory is `<basedir>/lib/plugin`, under
+  `<basedir>/etc`), in directories only root can change. A federated
+  catalog's builds install with its key in `marina.trusted_keys_dir`, or,
+  without it, as `community` through the signed catalogs that federate it,
+  when the configured catalog's key has `federated community` in its `.trust`
+  file (see [Trust is decided locally](#trust-is-decided-locally)).
+- It verifies the build's signature, a statement of its name, version,
+  soname, checksums, and suggested trust signed with the catalog's key, and
+  the file's SHA-256 against it. A catalog published before builds were signed
+  has no `build_signature`: its Marina Server must publish it again.
+- It works out the build's trust itself: the trust the statement suggests, as
+  far as the key's `.trust` file goes (see
+  [Trust is decided locally](#trust-is-decided-locally)).
+- It installs the whole build: a library, or every file of a `tar.gz` laid
+  out like a tarball install of the server (`lib/plugin/`, `bin/`, `share/`,
+  `etc/`, ...). A build below `verified` may install only in the plugin
+  directory, `<basedir>/share/mysql/<name>/`, and `/etc/mysql/<name>/`, and no
+  set-user-ID file. Links and special files are refused.
+- It never replaces a file it did not install, keeps an existing
+  configuration file and writes the new one as `<file>.marinanew`, and lists
+  every file it installed in `<soname>.marina.files`, which uninstall removes,
+  keeping a changed configuration file as `<file>.marinasave`.
+- The plugin directory is the parent of the tool's own directory, and must be
+  owned by root (or by the tool's own user, without set-user-ID) and closed to
+  others.
+
+[mariadb-plugin-marina's README](https://github.com/MariaDB/mariadb-plugin-marina#the-installer-marina_tool)
+describes the layout and the rules in full.
+
+With systemd, a unit that sets `ProtectSystem` makes `/usr` read-only for the server and the tool:
+add `ReadWritePaths=<plugin_dir>`, and the other directories your builds install in, to it. A file system mounted `nosuid`, and a container with `no-new-privileges`,
+ignore the set-user-ID bit: the tool then says it is not running as the owner
+of the plugin directory. Under SELinux or AppArmor, the server's policy must
+let the tool write the plugin directory.
+
 ## SQL reference
 
 ### `performance_schema.marina_catalog`
@@ -267,7 +368,7 @@ query reads a consistent snapshot of the catalog.
 | `DEPENDENCIES` | Runtime dependencies to install separately. A catalog component or plugin named here must be loaded first (see [Dependencies](#how-operations-work)). |
 | `KIND` | `component` or `plugin`. |
 | `PLUGIN_NAMES` | For traditional plugins, the names passed to `INSTALL PLUGIN`. |
-| `TRUST` | `verified`, `screened`, `community`, or `commercial`: the build's trust label as it counts on this server. A federated catalog's label counts only as `marina.federated_trust` allows; otherwise this is `community`. `commercial` always counts. See [Trust labels of federated catalogs](#trust-labels-of-federated-catalogs). |
+| `TRUST` | `verified`, `screened`, `community`, or `commercial`: the build's trust label as it counts on this server: no higher than the local trust of the key that signed its catalog, and `community` for a federated catalog whose key is not in `marina.trusted_keys_dir`. `commercial` always counts. See [Trust is decided locally](#trust-is-decided-locally). |
 | `DECLARED_TRUST` | The label the build's own catalog gives: `verified` (staff reviewed the code and tested the build), `screened` (automated checks passed), `community` (no review, and the default), or `commercial` (installs only where the catalog's key is present; see [Commercial builds](#commercial-builds)). Catalogs that predate the field say `certification`: `certified` reads as `verified`, anything else as `community`. |
 | `FOUNDRY_BUILD` | `YES` when MariaDB Foundry compiled the build from source. |
 
@@ -357,12 +458,12 @@ restart.
 | `marina.auto_refresh` | `ON` | Refresh the catalogs when the component is loaded. |
 | `marina.refresh_interval` | `0` | Also refresh the catalogs in the background every this many seconds, counted from the previous automatic refresh. `0` turns it off; values from 1 to 59 count as 60. Takes effect at once when changed. Like `marina.refresh`, a failed refresh keeps the previous catalog and reports the error in the status message. |
 | `marina.config_file` | empty | Read repositories from this file only, instead of the server's option files. |
-| `marina.connect_timeout` | `10` | HTTPS connect timeout, in seconds (1-300). |
-| `marina.transfer_timeout` | `120` | HTTPS transfer timeout, in seconds (1-3600). |
+| `marina.connect_timeout` | `10` | HTTP(S) connect timeout, in seconds (1-300). |
+| `marina.transfer_timeout` | `120` | HTTP(S) transfer timeout, in seconds (1-3600). |
 | `marina.refresh` | `OFF` | `SET GLOBAL marina.refresh = ON` refreshes the catalogs now. Requires `MARINA_ADMIN`. |
 | `marina.catalog_conflict` | `NEWEST` | What `marina_install` and `marina_update` do when called without a catalog and the name (or the requested `name@version`) has a compatible build in more than one catalog. `ERROR` fails and lists the catalogs, `NEWEST` picks the highest `PLUGIN_VERSION` (the first configured catalog wins a tie), and `FIRST` picks the catalog whose `[marina:NAME]` section appears first in the option files. |
-| `marina.federated_trust` | `LOCAL_KEYS` | Whose trust labels federated catalogs keep: `LOCAL_KEYS` when the catalog's key is in `marina.trusted_keys_dir`, `ALL` always, `NONE` never. A label not kept counts as `community`. Takes effect at once. Setting it requires `MARINA_ADMIN` as well as `SYSTEM_VARIABLES_ADMIN` (or `SUPER`). |
-| `marina.trusted_keys_dir` | `/etc/mysql/marina/trusted.d` | Directory of Minisign public keys (`*.pub`, root-owned) whose federated catalogs keep their trust labels under `LOCAL_KEYS`. Read at each refresh. Empty means none. |
+| `marina.federated_trust` | `LOCAL_KEYS` | Whose trust labels federated catalogs keep: `LOCAL_KEYS` as far as the local trust of the catalog's key in `marina.trusted_keys_dir` goes, `NONE` never. A label not kept counts as `community`. Takes effect at once. Setting it requires `MARINA_ADMIN` as well as `SYSTEM_VARIABLES_ADMIN` (or `SUPER`). |
+| `marina.trusted_keys_dir` | `/etc/mysql/marina/trusted.d` | Directory of Minisign public keys (`*.pub`, root-owned), each trusted as its `.trust` file says (`verified` without one), whose federated catalogs keep their trust labels that far under `LOCAL_KEYS`. Read at each refresh. Empty means none. |
 | `marina.license_dir` | `/etc/mysql/marina/license.d` | Directory of license keys for encrypted builds, one `<key_id>.key` file each (root-owned, closed to other users). Read at each install or update. Read-only. |
 
 With `NEWEST`, any trusted catalog can take over a name by publishing a higher
@@ -384,28 +485,31 @@ the error names that repository, and the previous catalog is kept. This is
 stricter than the MariaDB plugin, which skips a failing repository.
 
 **Install.** The build is downloaded, its SHA-256 compared with the signed
-catalog, the library extracted when the build is a `tar.gz` archive, and the
-result written atomically to the plugin directory. It is then loaded with
+catalog, and decrypted when it is encrypted. `marina_tool` verifies its
+`build_signature` and installs it, all of a `tar.gz` with Marina's layout. It
+is then loaded with
 `INSTALL COMPONENT`, or with `INSTALL PLUGIN` for each name in `plugin_names`.
 If one of several plugins fails to load, the ones already installed are
 uninstalled again, and the library and its metadata are removed so a later
 retry starts clean. Marina records the installed version, checksum, and
-catalog next to the library in `<soname>.marina.meta`. If a library with the
-same name already exists without matching Marina metadata, installation stops
-instead of overwriting it.
+catalog in `<soname>.marina.meta`, and the build's files in
+`<soname>.marina.files`. If a file of the build already exists and Marina did
+not install it, installation stops instead of overwriting it.
 
 **Update.** Only libraries installed by Marina from the same catalog can be
 updated. The new build is downloaded and verified while the current version
-keeps running. The old library is then unloaded, moved aside to
-`<soname>.marina.backup`, and replaced. If writing or loading the new version
-fails, the previous library is restored and loaded again with the plugin names
-it had before. If the failed new library cannot be unloaded, the backup is
+keeps running. The old library is then unloaded, its files moved aside as
+`<file>.marina.backup`, and the new build installed; configuration files are
+kept, a new one written as `<file>.marinanew`. If writing or loading the new
+version fails, the previous files are restored and the library loaded again
+with the plugin names it had before. If the failed new library cannot be unloaded, the backup is
 kept for manual recovery. A library that was not loaded before the update stays
 unloaded.
 
 **Uninstall.** Only libraries installed by Marina from the same catalog can be
-uninstalled. The component or plugins are unloaded if loaded, then the library
-and its metadata file are removed.
+uninstalled. The component or plugins are unloaded if loaded, then the files
+its install listed and its metadata are removed; a configuration file you
+changed is kept as `<file>.marinasave`.
 
 **Dependencies.** `marina_install` and `marina_update` refuse a build while a
 catalog plugin named in its `DEPENDENCIES` is not loaded, or is loaded in a
@@ -435,16 +539,23 @@ result of `marina_install` and `marina_update`. Marina never manages
   not group- or world-writable.
 - A federated catalog is trusted only through the public key listed by the
   signed catalog that federates it, so trusting a catalog also trusts the
-  catalogs it federates. Their trust labels are a separate matter: by default
-  they count only when the federated catalog's own key is in
-  `marina.trusted_keys_dir`, which only root can change.
-- Only HTTPS URLs are accepted for catalogs and downloads.
+  catalogs it federates. Their trust labels are a separate matter: they count
+  only when the federated catalog's own key is in `marina.trusted_keys_dir`,
+  which only root can change.
+- Trust is decided locally: a label counts only up to the trust root gives the
+  key that signed it, and `marina_tool` works it out again, from the build's
+  own signature, before writing. Only a `verified` build may install outside
+  the plugin directory and the plugin's own `share` and `etc` directories, or
+  install a set-user-ID file.
+- Catalogs, signatures, and downloads may use `http://` or `https://`: they
+  are verified by signature and SHA-256, not by the transport.
 - Downloads must match the SHA-256 in the signed catalog. The checksum covers
   the complete downloaded file, including an archive.
-- Archive members must be safe relative paths to a regular file; links, path
-  traversal, duplicate members, and oversized entries are refused.
+- Archive members must be safe relative paths to regular files or
+  directories; links, special files, path traversal, and duplicate members are
+  refused.
 - Size limits: catalog 4 MiB and 4096 entries, signature 16 KiB, public key
-  4 KiB, library 256 MiB.
+  4 KiB, download 256 MiB, archive 1 GiB once extracted.
 - Installing, updating, uninstalling, and refreshing require `MARINA_ADMIN`.
 - Update and uninstall refuse libraries Marina did not install, or that came
   from another catalog.
@@ -481,17 +592,19 @@ later) development headers, plus RapidJSON from the MySQL source tree
 | `MYSQL_BUILD_DIR` | empty | Configured MySQL build tree, for generated headers such as `my_config.h` and `mysqld_error.h`. |
 | `MYSQL_INCLUDE_DIR` | empty | Installed server development headers, as an alternative to `MYSQL_BUILD_DIR`. |
 | `MARINA_BUILD_COMPONENT` | `ON` | Build the component itself. |
+| `MARINA_BUILTIN_KEY_FILE` | empty | A Minisign public key file built into the component and `marina_tool` as the MariaDB catalog key: a `[marina:NAME]` section without `trusted_key_file` is verified with it, and it counts as a `verified` key in `marina.trusted_keys_dir`. |
 
 Inside a MySQL source tree these are set automatically.
 
 ## Testing
 
-`tests/core_test.cc` exercises the catalog parser, archive extraction, and
-repository configuration without a running server:
+`tests/core_test.cc` exercises the catalog parser, repository configuration,
+and the install lifecycle (with a stand-in for `marina_tool`) without a
+running server:
 
 ```sh
 g++ -std=c++17 -I. -I/path/to/mysql-server/extra/rapidjson/include \
-  tests/core_test.cc -o /tmp/marina_core_tests -lcurl -larchive -lcrypto -lpthread
+  tests/core_test.cc -o /tmp/marina_core_tests -lcurl -lcrypto -lpthread
 /tmp/marina_core_tests
 ```
 

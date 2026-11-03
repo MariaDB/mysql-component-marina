@@ -28,6 +28,9 @@ struct Repo_entry {
   // The Minisign key line of the federated catalog that signed this entry;
   // empty for a configured catalog.
   std::string signer_key;
+  // The build's statement and its Minisign signature, made with the
+  // catalog's key, which marina_tool verifies (see tool/marina_tool.h).
+  std::string build_signature;
 };
 struct Runtime_info {
   bool loaded = false;
@@ -42,6 +45,11 @@ struct Host {
   // empty.
   std::function<bool(const std::string&, size_t, std::string*, std::string*)>
       download;
+  // Optional installer injection for tests (arguments, message, error); see
+  // tool/marina_tool.h. Production leaves this empty: marina_tool runs.
+  std::function<bool(const std::vector<std::string>&, std::string*,
+                     std::string*)>
+      tool;
   // Must throw on registry failure; a failed query must never mean "unloaded".
   std::function<Runtime_info(const std::string&)> runtime;
 };
