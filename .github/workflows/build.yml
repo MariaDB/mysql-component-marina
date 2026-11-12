@@ -32,5 +32,9 @@ jobs:
           9.7.4
           26.7.0
           26.10.0
+      el_versions: |
+          8
+          9
+          10
 
       run_tests: false
