@@ -327,9 +327,12 @@ static bool verify_minisign(const std::string& message,
   return true;
 }
 
+// A catalog string: no NUL, no CR, at most 2048 bytes, and on one line
+// unless multiline (build_signature: its statement, then the minisign
+// signature's lines).
 static bool json_string_field(const rapidjson::Value& object, const char* key,
                               std::string* out, bool required,
-                              std::string* error) {
+                              std::string* error, bool multiline = false) {
   auto it = object.FindMember(key);
   if (it == object.MemberEnd() && !required) {
     out->clear();
@@ -341,7 +344,7 @@ static bool json_string_field(const rapidjson::Value& object, const char* key,
   }
   out->assign(it->value.GetString(), it->value.GetStringLength());
   if (out->find('\0') != std::string::npos ||
-      out->find('\n') != std::string::npos ||
+      (!multiline && out->find('\n') != std::string::npos) ||
       out->find('\r') != std::string::npos || out->size() > 2048) {
     *error = std::string("Invalid or oversized catalog field: ") + key;
     return false;
@@ -497,7 +500,7 @@ static bool parse_catalog(const std::string& json,
         !json_string_field(obj, "plain_sha256", &e.plain_sha256, false,
                            error) ||
         !json_string_field(obj, "build_signature", &e.build_signature, false,
-                           error))
+                           error, true))
       return false;
     // An unknown cipher is reported when the build is installed.
     if (!e.encryption.empty() &&

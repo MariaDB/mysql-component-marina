@@ -1,0 +1,26 @@
+/build*/
+/CMakeFiles/
+/CMakeCache.txt
+/Testing/
+/compile_commands.json
+*.o
+*.a
+*.so
+*.so.*
+*.tmp
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+.agents/
+.aws/
+.codex/
+.claude/
+
+# Installed-package state
+*.marina.meta
+*.marina.backup
+/marina_core_tests
