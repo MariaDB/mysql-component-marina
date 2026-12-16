@@ -6,7 +6,7 @@ cmake_minimum_required(VERSION 3.16)
 
 # Supports both MySQL's components/ tree and an independent development build.
 if(NOT COMMAND MYSQL_ADD_COMPONENT)
-  project(mysql_component_marina VERSION 0.2.1 LANGUAGES CXX)
+  project(mysql_component_marina VERSION 0.3.0 LANGUAGES CXX)
   option(MARINA_BUILD_COMPONENT "Build the MySQL component" ON)
   set(MYSQL_SOURCE_DIR "" CACHE PATH "MySQL source tree (matching the target server)")
   set(MYSQL_BUILD_DIR "" CACHE PATH "Configured MySQL build tree, for generated headers")

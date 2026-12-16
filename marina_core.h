@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
+// The component's version, in its metadata and in download reports.
+#define MARINA_COMPONENT_VERSION "0.3.0"
 #include <functional>
 #include <map>
 #include <string>
@@ -52,6 +54,19 @@ struct Host {
       tool;
   // Must throw on registry failure; a failed query must never mean "unloaded".
   std::function<Runtime_info(const std::string&)> runtime;
+  // The server's @@server_uuid, sent to catalogs that announce a download
+  // tracker (see set_download_tracking()).
+  std::string server_uuid;
+  // Optional: tests see the Marina-* headers of each catalog fetch that
+  // sends them.
+  std::function<void(const std::string&, const std::vector<std::string>&)>
+      sent_headers;
+  // Optional transport for download reports (tracker, JSON body, error);
+  // production posts them.
+  std::function<bool(const std::string&, const std::string&, std::string*)>
+      report;
+  // Optional: where a failed report is logged as a warning.
+  std::function<void(const std::string&)> warning;
 };
 void configure(Host host);
 bool refresh_catalog(std::string* error);
@@ -80,6 +95,15 @@ void set_license_dir(const std::string& dir);
 // License keys held in memory, by key_id (the raw 32-byte key), used before
 // any key file; an agent sets the ones its task carries, then clears them.
 void set_license_keys(const std::map<std::string, std::string>& keys);
+// Download tracking (the catalog protocol's "Download tracking"): when on,
+// a catalog whose last verified copy announces a download_tracker gets the
+// server's identity in Marina-* headers and a report of each install and
+// update. Off unless set.
+void set_download_tracking(bool on);
+// Reports go to a thread of their own once started; before, or after
+// stop_reporter(), they are posted at once (tests).
+void start_reporter();
+void stop_reporter();
 // The trust label shown and used for `entry`: its catalog's own label, or
 // "community" when the federated-trust policy does not accept it.
 std::string effective_trust(const Repo_entry& entry);

@@ -6,18 +6,18 @@ ERROR HY000: marina UDF failed; Unknown option in [marina:community]: enabled
 SHOW GLOBAL STATUS LIKE 'Marina_message';
 Variable_name	Value
 Marina_message	Unknown option in [marina:community]: enabled
-# Only HTTPS catalog URLs are accepted
+# Only http:// and https:// catalog URLs are accepted
 SET GLOBAL marina.refresh = ON;
-ERROR HY000: marina UDF failed; Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+ERROR HY000: marina UDF failed; Repository 'community' requires an http:// or https:// catalog_url and an absolute trusted_key_file
 SHOW GLOBAL STATUS LIKE 'Marina_message';
 Variable_name	Value
-Marina_message	Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+Marina_message	Repository 'community' requires an http:// or https:// catalog_url and an absolute trusted_key_file
 # The trusted key must be an absolute path
 SET GLOBAL marina.refresh = ON;
-ERROR HY000: marina UDF failed; Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+ERROR HY000: marina UDF failed; Repository 'community' requires an http:// or https:// catalog_url and an absolute trusted_key_file
 SHOW GLOBAL STATUS LIKE 'Marina_message';
 Variable_name	Value
-Marina_message	Repository 'community' requires an HTTPS catalog_url and an absolute trusted_key_file
+Marina_message	Repository 'community' requires an http:// or https:// catalog_url and an absolute trusted_key_file
 # A missing trusted key fails the refresh and names the repository
 SET GLOBAL marina.refresh = ON;
 ERROR HY000: marina UDF failed; Repository 'community': Cannot open trusted Minisign key: No such file or directory

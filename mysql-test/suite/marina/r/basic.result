@@ -14,6 +14,7 @@ marina.auto_refresh	ON
 marina.catalog_conflict	NEWEST
 marina.config_file	
 marina.connect_timeout	10
+marina.download_tracking	ON
 marina.federated_trust	LOCAL_KEYS
 marina.license_dir	/etc/mysql/marina/license.d
 marina.refresh	OFF
@@ -89,18 +90,20 @@ SELECT @@marina.catalog_conflict;
 @@marina.catalog_conflict
 NEWEST
 # Federated trust policy is dynamic; the key directory is not
-SET GLOBAL marina.federated_trust = 'all';
-SELECT @@marina.federated_trust;
-@@marina.federated_trust
-ALL
-SET GLOBAL marina.federated_trust = 2;
+SET GLOBAL marina.federated_trust = 'none';
 SELECT @@marina.federated_trust;
 @@marina.federated_trust
 NONE
+SET GLOBAL marina.federated_trust = 0;
+SELECT @@marina.federated_trust;
+@@marina.federated_trust
+LOCAL_KEYS
 SET GLOBAL marina.federated_trust = 'SOME';
 ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of 'SOME'
-SET GLOBAL marina.federated_trust = 3;
-ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of '3'
+SET GLOBAL marina.federated_trust = 'ALL';
+ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of 'ALL'
+SET GLOBAL marina.federated_trust = 2;
+ERROR 42000: Variable 'marina.federated_trust' can't be set to the value of '2'
 SET GLOBAL marina.federated_trust = DEFAULT;
 SELECT @@marina.federated_trust;
 @@marina.federated_trust

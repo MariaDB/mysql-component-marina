@@ -24,10 +24,10 @@ SET GLOBAL marina.refresh = ON;
 SHOW GLOBAL STATUS LIKE 'Marina_message';
 --remove_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
 
---echo # Only HTTPS catalog URLs are accepted
+--echo # Only http:// and https:// catalog URLs are accepted
 --write_file $MYSQLTEST_VARDIR/marina-repos/community.cnf
 [marina:community]
-catalog_url=http://example.invalid/catalog.json
+catalog_url=ftp://example.invalid/catalog.json
 trusted_key_file=/nonexistent/marina-community.pub
 EOF
 --error ER_UDF_ERROR

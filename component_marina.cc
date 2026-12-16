@@ -71,6 +71,9 @@ namespace {
 constexpr char privilege[] = "MARINA_ADMIN";
 std::mutex settings_lock;
 bool auto_refresh = true, refresh_switch = false;
+// Identify this server to the catalogs that announce a download tracker, and
+// report installs and updates to them (see marina::set_download_tracking).
+bool download_tracking = true;
 // While the component registers its variables, persisted values are applied
 // without a session to check privileges against.
 bool initializing = true;
@@ -430,8 +433,13 @@ void configure_host() {
   marina::Host host;
   static const std::string plugin_dir = server_variable("plugin_dir");
   static const std::string version = server_variable("version");
+  static const std::string server_uuid = server_variable("server_uuid");
   host.plugin_dir = plugin_dir;
   host.server_version = version;
+  host.server_uuid = server_uuid;
+  host.warning = [](const std::string& text) {
+    LogComponentErr(WARNING_LEVEL, ER_LOG_PRINTF_MSG, text.c_str());
+  };
   host.config_files = config_paths();
   host.load = load;
   host.runtime = runtime;
@@ -441,6 +449,7 @@ void configure_host() {
   marina::set_trust_policy(federated_trust);
   marina::set_trusted_keys_dir(trusted_keys_dir ? trusted_keys_dir : "");
   marina::set_license_dir(license_dir ? license_dir : "");
+  marina::set_download_tracking(download_tracking);
 }
 bool refresh_catalog(std::string* error) {
   std::lock_guard<std::mutex> lock(settings_lock);
@@ -790,6 +799,11 @@ void federated_trust_update(MYSQL_THD, SYS_VAR*, void* value,
   *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
   marina::set_trust_policy(*static_cast<const unsigned long*>(save));
 }
+void download_tracking_update(MYSQL_THD, SYS_VAR*, void* value,
+                              const void* save) {
+  *static_cast<bool*>(value) = *static_cast<const bool*>(save);
+  marina::set_download_tracking(*static_cast<const bool*>(save));
+}
 void catalog_conflict_update(MYSQL_THD, SYS_VAR*, void* value,
                              const void* save) {
   *static_cast<unsigned long*>(value) = *static_cast<const unsigned long*>(save);
@@ -868,7 +882,11 @@ bool register_variables() {
              "goes, NONE never; builds whose label is not kept count as "
              "community",
              &trust, &federated_trust, federated_trust_check,
-             federated_trust_update);
+             federated_trust_update) &&
+         add("download_tracking", PLUGIN_VAR_BOOL | PLUGIN_VAR_RQCMDARG,
+             "Identify this server to the catalogs that announce a download "
+             "tracker, and report each install and update to them",
+             &yes, &download_tracking, nullptr, download_tracking_update);
 }
 bool cleanup() {
   // Never unload code while a UDF is in use. Keep remaining registrations
@@ -959,6 +977,7 @@ mysql_service_status_t component_init() {
       configure_host();
     }
     start_refresher();
+    marina::start_reporter();
     return 0;
   } catch (const std::exception& failure) {
     LogComponentErr(ERROR_LEVEL, ER_LOG_PRINTF_MSG, failure.what());
@@ -972,9 +991,12 @@ mysql_service_status_t component_init() {
 mysql_service_status_t component_deinit() {
   try {
     stop_refresher();
+    marina::stop_reporter();
     const bool failed = cleanup();
-    if (failed)
-      start_refresher();  // the component stays loaded
+    if (failed) {  // the component stays loaded
+      start_refresher();
+      marina::start_reporter();
+    }
     return failed ? 1 : 0;
   } catch (...) {
     return 1;
@@ -1009,7 +1031,8 @@ REQUIRES_SERVICE(log_builtins), REQUIRES_SERVICE(log_builtins_string),
     REQUIRES_SERVICE(pfs_plugin_column_string_v2), END_COMPONENT_REQUIRES();
 BEGIN_COMPONENT_METADATA(marina)
 METADATA("mysql.author", "lefred"), METADATA("mysql.license", "GPL"),
-    METADATA("marina.version", "0.2.1"), END_COMPONENT_METADATA();
+    METADATA("marina.version", MARINA_COMPONENT_VERSION),
+    END_COMPONENT_METADATA();
 DECLARE_COMPONENT(marina, "mysql:marina")
 component_init, component_deinit END_DECLARE_COMPONENT();
 DECLARE_LIBRARY_COMPONENTS& COMPONENT_REF(marina) END_DECLARE_LIBRARY_COMPONENTS

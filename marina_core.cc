@@ -12,12 +12,14 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <condition_variable>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -28,7 +30,7 @@
 #define O_NOFOLLOW 0
 #endif
 
-#define MAX_CATALOG_BYTES (4U * 1024U * 1024U)
+#define MAX_CATALOG_BYTES (32U * 1024U * 1024U)
 #define MAX_PLUGIN_BYTES (256U * 1024U * 1024U)
 #define MAX_SIGNATURE_BYTES (16U * 1024U)
 #define MAX_PUBLIC_KEY_BYTES (4U * 1024U)
@@ -70,6 +72,12 @@ static std::map<std::string, int> catalog_trust;
 // agent task carries (set_license_keys()).
 static std::string license_dir;
 static std::map<std::string, std::string> license_keys;
+// Download tracking (set_download_tracking()): each catalog's tracker from
+// its last verified copy, and each loaded catalog's URL, by catalog name.
+static bool download_tracking = false;
+static std::map<std::string, std::string> catalog_trackers;
+static std::map<std::string, std::string> catalog_urls;
+#define MAX_TRACKER_URL 2048
 
 static void set_message(const std::string& s) {
   std::lock_guard<std::mutex> guard(repo_lock);
@@ -103,7 +111,8 @@ static size_t curl_write(char* ptr, size_t size, size_t nmemb, void* opaque) {
 }
 
 static bool https_fetch(const std::string& url, size_t limit, std::string* out,
-                        std::string* error) {
+                        std::string* error,
+                        const std::vector<std::string>* headers = nullptr) {
   if (!repo_url_valid(url)) {
     *error = "Only http:// and https:// URLs are allowed";
     return false;
@@ -136,6 +145,12 @@ static bool https_fetch(const std::string& url, size_t limit, std::string* out,
   curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_error);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &d);
+  struct curl_slist* header_list = nullptr;
+  if (headers) {
+    for (const std::string& header : *headers)
+      header_list = curl_slist_append(header_list, header.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, header_list);
+  }
   CURLcode rc = CURLE_OK;
   long response = 0;
   for (int attempt = 0; attempt < 3; ++attempt) {
@@ -152,6 +167,7 @@ static bool https_fetch(const std::string& url, size_t limit, std::string* out,
       break;
   }
   curl_easy_cleanup(curl);
+  curl_slist_free_all(header_list);
   if (rc != CURLE_OK || response < 200 || response >= 300) {
     if (d.too_large)
       *error = "Download exceeds configured safety limit";
@@ -168,9 +184,12 @@ static bool https_fetch(const std::string& url, size_t limit, std::string* out,
 // Production uses the HTTP(S) transport; core tests supply a deterministic host
 // transport.
 static bool fetch(const std::string& url, size_t limit, std::string* out,
-                  std::string* error) {
+                  std::string* error,
+                  const std::vector<std::string>* headers = nullptr) {
+  if (headers && host.sent_headers)
+    host.sent_headers(url, *headers);
   return host.download ? host.download(url, limit, out, error)
-                       : https_fetch(url, limit, out, error);
+                       : https_fetch(url, limit, out, error, headers);
 }
 
 static bool read_trusted_key(std::string* contents, std::string* error,
@@ -424,7 +443,7 @@ static bool parse_catalog(const std::string& json,
   }
   if (members && !parse_federation(root, members, error))
     return false;
-  if (root["plugins"].Size() > 4096) {
+  if (root["plugins"].Size() > 32768) {
     *error = "Too many catalog entries";
     return false;
   }
@@ -679,30 +698,92 @@ static Trusted_keys read_trusted_keys(std::vector<std::string>* warnings) {
   return keys;
 }
 
+static std::string local_architecture();
+
+static std::string local_os() {
+#if defined(__linux__)
+  return "linux";
+#elif defined(__APPLE__)
+  return "darwin";
+#elif defined(__FreeBSD__)
+  return "freebsd";
+#else
+  return "unknown";
+#endif
+}
+
+// The server's version without its suffix: 9.7.0 for 9.7.0-debug.
+static std::string short_server_version() {
+  return host.server_version.substr(0, host.server_version.find('-'));
+}
+
+// What a catalog that announces a tracker is told when it is fetched.
+static std::vector<std::string> identity_headers() {
+  std::vector<std::string> headers;
+  if (!host.server_uuid.empty())
+    headers.push_back("Marina-Server-Uid: " + host.server_uuid);
+  headers.push_back("Marina-Flavor: mysql");
+  headers.push_back("Marina-Server-Version: " + short_server_version());
+  headers.push_back("Marina-Os: " + local_os());
+  headers.push_back("Marina-Arch: " + local_architecture());
+  headers.push_back("Marina-Client-Version: " MARINA_COMPONENT_VERSION);
+  return headers;
+}
+
+// A catalog's download_tracker; "" when it has none or a malformed one.
+static std::string catalog_tracker(const std::string& json) {
+  rapidjson::Document root;
+  root.Parse(json.data(), json.size());
+  if (root.HasParseError() || !root.IsObject())
+    return std::string();
+  auto found = root.FindMember("download_tracker");
+  if (found == root.MemberEnd() || !found->value.IsString())
+    return std::string();
+  std::string tracker(found->value.GetString(), found->value.GetStringLength());
+  if (tracker.size() > MAX_TRACKER_URL || !repo_url_valid(tracker))
+    return std::string();
+  return tracker;
+}
+
 static bool refresh_repositories(const std::vector<Marina_repository>& repos,
                                  std::string* error,
                                  std::vector<std::string>* warnings) {
   std::vector<Repo_entry> combined;
   Catalog_proofs proofs;
+  std::map<std::string, std::string> trackers, urls, previous_trackers;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    if (download_tracking)
+      previous_trackers = catalog_trackers;
+  }
+  const std::vector<std::string> identity = identity_headers();
   // A federated catalog is verified with the key its parent's signed
   // catalog lists; a configured one with its local trusted_key_file, or the
   // built-in key without one.
-  auto load = [&proofs](const Marina_repository& repo,
-                        std::vector<Repo_entry>* parsed,
-                        std::vector<Repo_federation_member>* members,
-                        std::string* error) {
+  auto load = [&proofs, &trackers, &urls, &previous_trackers, &identity](
+                  const Marina_repository& repo,
+                  std::vector<Repo_entry>* parsed,
+                  std::vector<Repo_federation_member>* members,
+                  std::string* error) {
     std::string body, signature, public_key = repo.public_key;
     if (public_key.empty() && repo.key.empty())
       public_key = repo_builtin_key();
+    // Only a catalog that announced a tracker learns who fetches it.
+    const bool identify = previous_trackers.count(repo.name) > 0;
     if (!(!public_key.empty() ||
           read_trusted_key(&public_key, error, repo.key.c_str())) ||
-        !fetch(repo.url, MAX_CATALOG_BYTES, &body, error) ||
+        !fetch(repo.url, MAX_CATALOG_BYTES, &body, error,
+               identify ? &identity : nullptr) ||
         !fetch(repo.url + ".minisig", MAX_SIGNATURE_BYTES, &signature,
                error) ||
         !verify_minisign(body, signature, public_key, error) ||
         !parse_catalog(body, parsed, error, members))
       return false;
     proofs[repo.name] = std::make_pair(body, signature);
+    urls[repo.name] = repo.url;
+    const std::string tracker = catalog_tracker(body);
+    if (!tracker.empty())
+      trackers[repo.name] = tracker;
     // A federated catalog ("parent/name") has its key as "comment\nkey\n".
     if (repo.name.find('/') != std::string::npos) {
       const std::string key = text_lines(repo.public_key).back();
@@ -736,10 +817,17 @@ static bool refresh_repositories(const std::vector<Marina_repository>& repos,
     for (size_t slash = 0; slash != std::string::npos;) {
       slash = entry.catalog.find('/', slash + 1);
       const std::string name = entry.catalog.substr(0, slash);
-      if (!proofs.count(name) && catalog_proofs.count(name))
+      if (!proofs.count(name) && catalog_proofs.count(name)) {
         proofs[name] = catalog_proofs[name];
+        if (catalog_trackers.count(name))
+          trackers[name] = catalog_trackers[name];
+        if (catalog_urls.count(name))
+          urls[name] = catalog_urls[name];
+      }
     }
   catalog_proofs.swap(proofs);
+  catalog_trackers.swap(trackers);
+  catalog_urls.swap(urls);
   entries.swap(combined);
   trusted_keys.swap(keys);
   catalog_keys.swap(key_files);
@@ -1349,6 +1437,153 @@ static bool require_no_dependents(const std::string& name, std::string* error) {
   return true;
 }
 
+// Download reports go to a thread of their own once start_reporter() ran,
+// so that an install never waits for a tracker: at most 64 wait, later ones
+// are dropped, and the ones still waiting when the component stops are
+// dropped too.
+struct Download_report {
+  std::string tracker, body, what;
+};
+static std::mutex reporter_lock;
+static std::condition_variable reporter_wake;
+static std::vector<Download_report> reports;
+static bool reporter_running = false, reporter_stop = false;
+static std::thread reporter;
+static const size_t MAX_WAITING_REPORTS = 64;
+
+static std::string json_quote(const std::string& s) {
+  std::string out = "\"";
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += (char)c;
+    } else if (c < 0x20) {
+      char escaped[8];
+      snprintf(escaped, sizeof(escaped), "\\u%04x", c);
+      out += escaped;
+    } else {
+      out += (char)c;
+    }
+  }
+  return out + "\"";
+}
+
+// Posts a report: 2 s to connect, 5 s in all, no redirect, no retry.
+static bool post_report(const Download_report& report, std::string* error) {
+  if (host.report)
+    return host.report(report.tracker, report.body, error);
+  CURL* curl = curl_easy_init();
+  if (!curl) {
+    *error = "Cannot initialize libcurl";
+    return false;
+  }
+  char curl_error[CURL_ERROR_SIZE] = {0};
+  struct curl_slist* headers =
+      curl_slist_append(nullptr, "Content-Type: application/json");
+  Download sink(4096);
+  curl_easy_setopt(curl, CURLOPT_URL, report.tracker.c_str());
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, report.body.c_str());
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)report.body.size());
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500 /* 7.85.0 */
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+  curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                   (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 2L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 5L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+  curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                   "mysql-marina/" MARINA_COMPONENT_VERSION);
+  curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curl_error);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+  CURLcode rc = curl_easy_perform(curl);
+  long response = 0;
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response);
+  curl_easy_cleanup(curl);
+  curl_slist_free_all(headers);
+  if (rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && sink.too_large)) {
+    *error = curl_error[0] ? curl_error : curl_easy_strerror(rc);
+    return false;
+  }
+  if (response < 200 || response >= 300) {
+    *error = "HTTP " + std::to_string(response);
+    return false;
+  }
+  return true;
+}
+
+static void send_report(const Download_report& report) {
+  std::string error;
+  if (!post_report(report, &error) && host.warning)
+    host.warning("Marina: could not report the " + report.what + " to " +
+                 report.tracker + ": " + error);
+}
+
+static void reporter_loop() {
+  std::unique_lock<std::mutex> lock(reporter_lock);
+  while (!reporter_stop) {
+    if (reports.empty()) {
+      reporter_wake.wait(lock);
+      continue;
+    }
+    Download_report report = reports.front();
+    reports.erase(reports.begin());
+    lock.unlock();
+    send_report(report);
+    lock.lock();
+  }
+  reports.clear();
+}
+
+// Reports an install or update of a build to its catalog's tracker, when
+// the catalog announces one and download tracking is on.
+static void report_download(const char* operation, const Repo_entry& e,
+                            const std::string& previous_version) {
+  std::string tracker, catalog_url;
+  {
+    std::lock_guard<std::mutex> guard(repo_lock);
+    auto found = catalog_trackers.find(e.catalog);
+    if (!download_tracking || found == catalog_trackers.end())
+      return;
+    tracker = found->second;
+    catalog_url = catalog_urls[e.catalog];
+  }
+  std::string body = "{\"schema_version\":1,\"operation\":" +
+                     json_quote(operation) +
+                     ",\"catalog_url\":" + json_quote(catalog_url) +
+                     ",\"name\":" + json_quote(e.name) +
+                     ",\"version\":" + json_quote(e.version);
+  if (!previous_version.empty())
+    body += ",\"previous_version\":" + json_quote(previous_version);
+  body += ",\"soname\":" + json_quote(e.soname) +
+          ",\"sha256\":" + json_quote(e.sha256) +
+          ",\"server_uid\":" + json_quote(host.server_uuid) +
+          ",\"flavor\":\"mysql\",\"server_version\":" +
+          json_quote(short_server_version()) +
+          ",\"os\":" + json_quote(local_os()) +
+          ",\"architecture\":" + json_quote(local_architecture()) +
+          ",\"client_version\":\"" MARINA_COMPONENT_VERSION "\"}";
+  Download_report report{tracker, body,
+                         std::string(operation) + " of " + e.name + " " +
+                             e.version};
+  {
+    std::lock_guard<std::mutex> guard(reporter_lock);
+    if (reporter_running) {
+      if (reports.size() < MAX_WAITING_REPORTS) {
+        reports.push_back(report);
+        reporter_wake.notify_all();
+      }
+      return;
+    }
+  }
+  send_report(report);
+}
+
 static bool install(const std::string& name, std::string* error,
                     std::string* notice, const std::string& catalog,
                     const std::string& version) {
@@ -1426,6 +1661,7 @@ static bool install(const std::string& name, std::string* error,
     return false;
   }
   *notice = "Installed and loaded " + selected.name + " " + selected.version;
+  report_download("install", selected, std::string());
   if (!warnings.empty())
     *notice += ". " + warnings;
   if (!selected.dependencies.empty())
@@ -1634,6 +1870,7 @@ static bool update(const std::string& name, std::string* error,
     return false;
   }
   *notice = "Updated " + selected.name + " to " + selected.version;
+  report_download("update", selected, installed_version);
   *notice += was_loaded ? " and loaded it" : " (it remains unloaded)";
   if (!warnings.empty())
     *notice += ". " + warnings;
@@ -1658,6 +1895,31 @@ void set_trust_policy(unsigned long policy) {
 void set_trusted_keys_dir(const std::string& dir) {
   std::lock_guard<std::mutex> lock(repo_lock);
   trusted_keys_dir = dir;
+}
+void set_download_tracking(bool on) {
+  std::lock_guard<std::mutex> lock(repo_lock);
+  download_tracking = on;
+}
+void start_reporter() {
+  std::lock_guard<std::mutex> lock(reporter_lock);
+  if (reporter_running)
+    return;
+  reporter_stop = false;
+  reporter_running = true;
+  reporter = std::thread(reporter_loop);
+}
+void stop_reporter() {
+  {
+    std::lock_guard<std::mutex> lock(reporter_lock);
+    if (!reporter_running)
+      return;
+    reporter_stop = true;
+    reporter_wake.notify_all();
+  }
+  if (reporter.joinable())
+    reporter.join();
+  std::lock_guard<std::mutex> lock(reporter_lock);
+  reporter_running = false;
 }
 void set_license_dir(const std::string& dir) {
   std::lock_guard<std::mutex> lock(repo_lock);
