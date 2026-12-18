@@ -29,8 +29,13 @@ endif()
 set(MARINA_LIBS CURL::libcurl OpenSSL::Crypto Threads::Threads)
 # The MariaDB catalog key, built into the component and marina_tool (see
 # repo_builtin_key() in tool/marina_repositories.h): a Minisign public key
-# file. Without it, every [marina:NAME] section names its trusted_key_file.
-set(MARINA_BUILTIN_KEY_FILE "" CACHE FILEPATH
+# file, keys/marina.pub by default. Without it, every [marina:NAME] section
+# names its trusted_key_file.
+set(marina_default_key "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/keys/marina.pub")
+  set(marina_default_key "${CMAKE_CURRENT_SOURCE_DIR}/keys/marina.pub")
+endif()
+set(MARINA_BUILTIN_KEY_FILE "${marina_default_key}" CACHE FILEPATH
   "Minisign public key built into Marina as the MariaDB catalog key")
 if(MARINA_BUILTIN_KEY_FILE)
   file(STRINGS "${MARINA_BUILTIN_KEY_FILE}" marina_builtin_key
@@ -109,6 +114,14 @@ if(HAVE_POSIX_SPAWN_FILE_ACTIONS_ADDCLOSEFROM_NP AND TARGET component_marina)
 endif()
 if(TARGET component_marina AND TARGET marina_tool)
   add_dependencies(component_marina marina_tool)
+endif()
+
+# The MariaDB catalog, verified with the built-in key. Packaging installs with
+# prefix /, so the tarball holds etc/my.cnf.d/marina.cnf and the rpm/deb
+# /etc/my.cnf.d/marina.cnf (a %config(noreplace) file).
+if(TARGET component_marina)
+  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/marina.cnf"
+    DESTINATION etc/my.cnf.d COMPONENT Server)
 endif()
 
 # GNU unique symbols pin a library in memory and prevent a clean unload/reload.

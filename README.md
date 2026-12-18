@@ -107,6 +107,29 @@ optional repository argument of the SQL functions.
 | `trusted_key_file` | yes, unless built in | Absolute path of the Minisign public key that must have signed this catalog. Without it, the catalog is verified with the MariaDB key built into Marina (see `MARINA_BUILTIN_KEY_FILE`). |
 | `license_key_file` | no | Absolute path of the license key for this catalog's encrypted builds (see [Encrypted builds](#encrypted-builds)). |
 
+The MariaDB catalog needs no key file, as its key (`keys/marina.pub`) is
+built in. The packages ship it as `marina.cnf`, installed as
+`/etc/my.cnf.d/marina.cnf` by the rpm and deb, and as `etc/my.cnf.d/marina.cnf`
+in the tarball:
+
+```ini
+[marina:marina]
+catalog_url=https://marina.mariadb.org/catalog.json
+# no key required as it is built-in
+```
+
+The MySQL RPM's `/etc/my.cnf` does not read `/etc/my.cnf.d`. Add this line to
+`/etc/my.cnf` so the section is found:
+
+```ini
+!includedir /etc/my.cnf.d
+```
+
+Marina then reads `marina.cnf` along with any other `[marina:NAME]` sections in
+the server's option files. As a fallback, `marina.config_file` can point at
+`/etc/my.cnf.d/marina.cnf`, but then that file is the only one read: sections
+anywhere else are ignored.
+
 Unlike the MariaDB plugin, the component has no `enabled` option: to disable a
 repository, remove or comment out its section. Unknown options inside a
 `[marina:...]` section are rejected so typos are not silently ignored.
@@ -639,7 +662,7 @@ later) development headers, plus RapidJSON from the MySQL source tree
 | `MYSQL_BUILD_DIR` | empty | Configured MySQL build tree, for generated headers such as `my_config.h` and `mysqld_error.h`. |
 | `MYSQL_INCLUDE_DIR` | empty | Installed server development headers, as an alternative to `MYSQL_BUILD_DIR`. |
 | `MARINA_BUILD_COMPONENT` | `ON` | Build the component itself. |
-| `MARINA_BUILTIN_KEY_FILE` | empty | A Minisign public key file built into the component and `marina_tool` as the MariaDB catalog key: a `[marina:NAME]` section without `trusted_key_file` is verified with it, and it counts as a `verified` key in `marina.trusted_keys_dir`. |
+| `MARINA_BUILTIN_KEY_FILE` | `keys/marina.pub` | A Minisign public key file built into the component and `marina_tool` as the MariaDB catalog key: a `[marina:NAME]` section without `trusted_key_file` is verified with it, and it counts as a `verified` key in `marina.trusted_keys_dir`. |
 
 Inside a MySQL source tree these are set automatically.
 
