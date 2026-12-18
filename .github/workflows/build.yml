@@ -27,6 +27,7 @@ jobs:
       component_library: component_marina.so
 
       sdk_image: quay.io/lefred14/mysql-component-build
+      package_formats: deb rpm tgz
       mysql_versions: |
           9.7.2
           9.7.4
@@ -36,5 +37,13 @@ jobs:
           8
           9
           10
+      deb_distributions: |
+        jammy
+        noble
+        resolute
+        stonking
+        bookworm
+        trixie
+        sid
 
       run_tests: false
