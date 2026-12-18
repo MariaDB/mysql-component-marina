@@ -45,5 +45,9 @@ jobs:
         bookworm
         trixie
         sid
+      exclude: |
+        9.7.2-stonking 
+        9.7.4-stonking 
+        26.7.0-stonking
 
       run_tests: false
