@@ -37,7 +37,13 @@ can serve MariaDB and MySQL builds side by side.
 
 ## Quick start
 
-1. **Install the component library.** Build it against the exact MySQL
+1. **Install the component library.** The simplest way is the rpm or deb
+   from the [releases](https://github.com/MariaDB/mysql-component-marina/releases)
+   that matches your MySQL version and distribution, installed after the
+   MySQL server: it installs `component_marina.so`, `marina_tool` and
+   `/etc/my.cnf.d/marina.cnf`, and sets up `marina_tool_dir` as shown below.
+
+   Otherwise, build it against the exact MySQL
    version you run (see [Building from source](#building-from-source)) and
    copy `component_marina.so` into the server's plugin directory:
 
@@ -118,15 +124,11 @@ catalog_url=https://marina.mariadb.org/catalog.json
 # no key required as it is built-in
 ```
 
-The MySQL RPM's `/etc/my.cnf` does not read `/etc/my.cnf.d`. Add this line to
-`/etc/my.cnf` so the section is found:
-
-```ini
-!includedir /etc/my.cnf.d
-```
-
-Marina then reads `marina.cnf` along with any other `[marina:NAME]` sections in
-the server's option files. As a fallback, `marina.config_file` can point at
+Neither the MySQL RPM's `/etc/my.cnf` nor the deb's `/etc/mysql/my.cnf`
+includes `/etc/my.cnf.d`, so Marina reads the `*.cnf` files of that directory
+itself (see the list below): `marina.cnf` is found without changing the
+server's configuration, along with any other `[marina:NAME]` sections in the
+server's option files. As a fallback, `marina.config_file` can point at
 `/etc/my.cnf.d/marina.cnf`, but then that file is the only one read: sections
 anywhere else are ignored.
 
@@ -151,9 +153,11 @@ from the server's command line (`/proc/self/cmdline`):
 
 - with `--no-defaults`, nothing is read;
 - with `--defaults-file`, only that file is read;
-- otherwise `/etc/my.cnf`, `/etc/mysql/my.cnf`, the build's configured
+- otherwise `/etc/my.cnf`, `/etc/mysql/my.cnf`, the `*.cnf` files of
+  `/etc/my.cnf.d` (in name order), the build's configured
   `my.cnf` location, `$MYSQL_HOME/my.cnf`, the `--defaults-extra-file`, and
-  `~/.my.cnf` are read, when they exist.
+  `~/.my.cnf` are read, when they exist. A file also reached through an
+  `!includedir` is read again with the same values, which changes nothing.
 
 Set `marina.config_file` to read one explicit file instead, for example when
 the server's command line is not readable. `!include` and `!includedir` are
@@ -316,6 +320,12 @@ built with the component:
 | `<plugin_dir>` | `root:root`, `0755` |
 | `<plugin_dir>/marina_tool_dir` | the server's user (`mysql`), `0700`: no other user can run the tool |
 | `<plugin_dir>/marina_tool_dir/marina_tool` | `root:root`, `4755` (set-user-ID root) |
+
+The rpm's `%post` and the deb's `postinst` (`packaging/`) set these owners and
+modes on every install and upgrade. If the `mysql` user does not exist yet,
+they leave `marina_tool_dir` closed (`root`, `0700`) and the tool not
+set-user-ID: install the MySQL server first, or afterwards run
+`dpkg-reconfigure mysql-component-marina` or `dnf reinstall mysql-component-marina`.
 
 The component downloads the build, checks its `sha256`, and decrypts it when
 it is encrypted. It leaves the file and the build's `build_signature` from the

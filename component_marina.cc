@@ -23,10 +23,12 @@
 #include <mysqld_error.h>
 #include <mysql/udf_registration_types.h>
 #include <mysql/status_var.h>
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -404,6 +406,23 @@ std::vector<std::string> config_paths() {
   };
   optional("/etc/my.cnf");
   optional("/etc/mysql/my.cnf");
+  // The rpm and deb install marina.cnf in /etc/my.cnf.d, which MySQL's own
+  // configuration does not include (neither the RPM's /etc/my.cnf nor the
+  // deb's /etc/mysql/my.cnf). Read it anyway: mysqld ignores [marina:NAME]
+  // groups, and a section also reached through an !includedir is read again
+  // with the same values, which changes nothing.
+  if (DIR* dir = opendir("/etc/my.cnf.d")) {
+    std::vector<std::string> cnf;
+    while (struct dirent* entry = readdir(dir)) {
+      const std::string name = entry->d_name;
+      if (name.size() > 4 && name.compare(name.size() - 4, 4, ".cnf") == 0)
+        cnf.push_back("/etc/my.cnf.d/" + name);
+    }
+    closedir(dir);
+    std::sort(cnf.begin(), cnf.end());
+    for (const std::string& path : cnf)
+      optional(path);
+  }
 #ifdef MARINA_SYSCONFDIR
   const std::string configured = std::string(MARINA_SYSCONFDIR) + "/my.cnf";
   if (configured != "/etc/my.cnf" && configured != "/etc/mysql/my.cnf")

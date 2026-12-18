@@ -1,0 +1,24 @@
+#!/bin/sh
+# Copyright (c) 2026 MariaDB Foundation
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# marina_tool writes into the plugin directory for the component, so it must
+# be set-user-ID root, in a directory only the server's user (mysql) can
+# enter (see "The installer, marina_tool" in the README). The package ships
+# both with mode 0755: set the owner and modes on every install and upgrade,
+# as MariaDB's packages do for auth_pam_tool_dir.
+set -e
+d=/usr/lib64/mysql/plugin/marina_tool_dir
+if getent passwd mysql >/dev/null 2>&1; then
+  chown mysql:root "$d"
+  chmod 0700 "$d"
+  chown root:root "$d/marina_tool"
+  chmod 4755 "$d/marina_tool"
+else
+  # No server yet: keep the tool closed and not set-user-ID.
+  chown root:root "$d"
+  chmod 0700 "$d"
+  echo "mysql-component-marina: there is no mysql user, so marina_tool stays disabled." >&2
+  echo "  Install the MySQL server, then run: dnf reinstall mysql-component-marina" >&2
+fi
+exit 0

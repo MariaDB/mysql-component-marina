@@ -50,4 +50,9 @@ jobs:
         9.7.4-stonking 
         26.7.0-stonking
 
+      # The rpm gets its library requirements from rpmbuild; the deb lists
+      # them here (t64 names from noble and trixie on, plain ones before).
+      # packaging/deb/postinst and packaging/rpm/post set up marina_tool.
+      deb_depends: libarchive13t64 | libarchive13, libcurl4t64 | libcurl4, libssl3t64 | libssl3
+
       run_tests: false
